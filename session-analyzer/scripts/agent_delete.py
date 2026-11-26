@@ -300,28 +300,6 @@ def delete_claude_orphan_dir(project_dirname: str, mode: str) -> dict:
     return {"removed": removed, "errors": errors}
 
 
-def delete_claude_multica_sessions(project_dirname: str, sids: list, mode: str,
-                                    workspace_path: str | None = None,
-                                    cache_path: str | None = None) -> dict:
-    """Delete Claude sessions backed by Multica tasks.
-    In addition to normal Claude session cleanup, also removes:
-    - The Multica workspace task directory
-    - The Claude CLI Node.js cache directory
-    """
-    result = delete_claude_sessions(project_dirname, sids, mode)
-    for label, path_str in [("workspace", workspace_path), ("cache", cache_path)]:
-        if not path_str:
-            continue
-        p = Path(path_str)
-        if not p.exists():
-            continue
-        try:
-            remove_path(p, mode, result["removed"])
-        except Exception as e:
-            result["errors"].append(f"{p}: {e}")
-    return result
-
-
 # ─────────────────────────── Antigravity ───────────────────────────
 
 def _antigravity_live_uuids(root: Path, exclude: set | None = None) -> set:

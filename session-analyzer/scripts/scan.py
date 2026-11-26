@@ -22,8 +22,6 @@ import stat
 import sys
 import tempfile
 import time
-import urllib.request
-import urllib.error
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
@@ -195,15 +193,6 @@ HOME_PREFIX = str(HOME.parent)
 # 排除反斜杠并限长：transcript 里 PATH 等环境变量可能以字面 "\n" 拼接多段路径，
 # 不排除反斜杠会把整串吞成一个超长路径，随后 is_dir() 触发 ENAMETOOLONG。
 PATH_RE = re.compile(re.escape(HOME_PREFIX) + r"/[^\s\"'<>,;:)\]\\]{1,1024}")
-
-# Claude project dirs that correspond to Multica workspace tasks.
-# Encoded path: /Users/<user>/multica_workspaces/<ws_id>/<task_prefix>/workdir
-# becomes: -Users-<user>-multica-workspaces-<ws_id>-<task_prefix>-workdir
-MULTICA_CLAUDE_PATTERN = re.compile(
-    r"multica-workspaces-"
-    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-"
-    r"([0-9a-f]{8})-workdir$"
-)
 
 
 def _antigravity_project(transcript: Path) -> str | None:
@@ -518,7 +507,6 @@ def scan_claude() -> dict:
         )
         project["orphan_reason"] = _claude_orphan_reason(project_paths, orphan)
         agent["projects"].append(project)
-    _enrich_multica_sessions(agent)
     _finalize_agent(agent)
     return agent
 
@@ -727,229 +715,6 @@ def _greedy_resolve_path(segments: list[str]) -> str | None:
         if not found:
             return None
     return str(path)
-
-
-def _fetch_multica_task_status_map() -> dict[str, str]:
-    """Fetch task→issue status mapping from the Multica API.
-
-    Reads ~/.multica/config.json for auth, then:
-    1. GET /api/issues → build issue_id → status map
-    2. GET /api/agents → list all agents
-    3. GET /api/agents/{id}/tasks → map each task prefix to its issue status
-
-    Returns: {task_prefix_8char: issue_status}
-    - Issue in terminal state (done/cancelled) → task is safe to clean
-    - Issue NOT terminal (backlog/todo/in_progress/in_review/blocked) → task is active
-
-    Returns empty dict if config is missing or API is unreachable
-    (scan degrades gracefully to local-only gc_meta fallback).
-    """
-    config_path = HOME / ".multica" / "config.json"
-    if not config_path.exists():
-        return {}
-
-    try:
-        with config_path.open(encoding="utf-8") as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
-
-    token = config.get("token", "")
-    workspace_id = config.get("workspace_id", "")
-    server_url = config.get("server_url", "").rstrip("/")
-    if not token or not workspace_id or not server_url:
-        return {}
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "X-Workspace-Id": workspace_id,
-    }
-
-    def _api_get(path: str) -> list[dict]:
-        url = f"{server_url}{path}"
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.load(resp)
-        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError) as e:
-            print(f"[multica-api] GET {path} failed: {e}", file=sys.stderr)
-            return []
-        if isinstance(data, list):
-            return data
-        # issues endpoint returns {"issues": [...], "total": N}
-        for key in ("issues", "agents", "data", "items"):
-            if key in data and isinstance(data[key], list):
-                return data[key]
-        return []
-
-    # Step 1: list all issues → build issue_id → status map
-    issues = _api_get("/api/issues")
-    issue_status: dict[str, str] = {}
-    for issue in issues:
-        iid = issue.get("id", "")
-        s = issue.get("status", "")
-        if iid and s:
-            issue_status[iid] = s
-    if not issue_status:
-        print("[multica-api] No issues fetched, skipping task mapping", file=sys.stderr)
-        return {}
-
-    # Step 2: list all agents
-    agents = _api_get("/api/agents")
-    if not agents:
-        print("[multica-api] No agents fetched", file=sys.stderr)
-        return {}
-
-    # Step 3: for each agent, fetch tasks → map task prefix → issue status
-    # For tasks WITH issue_id: use issue status (done/cancelled = cleanable)
-    # For tasks WITHOUT issue_id (autopilot/chat): use task's own status
-    #   (completed/failed/cancelled = cleanable)
-    TASK_TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
-    status_map: dict[str, str] = {}
-    for agent in agents:
-        agent_id = agent.get("id", "")
-        if not agent_id:
-            continue
-        tasks = _api_get(f"/api/agents/{agent_id}/tasks")
-        for t in tasks:
-            tid = t.get("id", "")
-            iid = t.get("issue_id", "")
-            tstatus = t.get("status", "")
-            if not tid:
-                continue
-            prefix = tid[:8]
-            if iid:
-                # Task belongs to an issue → use issue status
-                status_map[prefix] = issue_status.get(iid, "unknown")
-            elif tstatus:
-                # No issue (autopilot/chat) → use task's own status,
-                # normalized to issue-style: terminal task states → "done"
-                if tstatus in TASK_TERMINAL_STATES:
-                    status_map[prefix] = "done"  # treat as cleanable
-                else:
-                    status_map[prefix] = "in_progress"  # treat as active
-
-    return status_map
-
-
-def _enrich_multica_sessions(agent: dict) -> None:
-    """Identify Claude sessions backed by Multica workspace tasks.
-    Enriches project/session dicts with completion status and extra cleanup
-    paths (workspace task dir + Claude CLI Node.js cache).
-
-    Uses the Multica API as the primary source for issue status.
-    An issue NOT in a terminal state (done/cancelled) means its tasks
-    may still be needed — those sessions are marked active and excluded
-    from bulk clean. Falls back to local .gc_meta.json when the API is
-    unavailable.
-    """
-    # Fetch authoritative status map from Multica API
-    # Returns: task_prefix_8char → issue_status
-    api_status_map = _fetch_multica_task_status_map()
-    api_available = bool(api_status_map)
-    print(f"[multica] API available: {api_available}, mapped {len(api_status_map)} task prefixes", file=sys.stderr)
-
-    multica_ws_root = HOME / "multica_workspaces"
-    cli_cache_root = HOME / "Library" / "Caches" / "claude-cli-nodejs"
-    cleanable_count = 0
-    active_count = 0
-
-    # Issue terminal states = safe to clean; everything else = do NOT bulk-clean
-    ISSUE_TERMINAL_STATES = frozenset({"done", "cancelled"})
-
-    for project in agent["projects"]:
-        m = MULTICA_CLAUDE_PATTERN.search(project["id"])
-        if not m:
-            continue
-        workspace_id = m.group(1)
-        task_prefix = m.group(2)
-
-        # Find matching task dir in workspace (short prefix → full UUID)
-        ws_dir = multica_ws_root / workspace_id
-        task_dir = None
-        task_id_full = None
-        if ws_dir.is_dir():
-            for d in ws_dir.iterdir():
-                if d.is_dir() and d.name.startswith(task_prefix):
-                    task_dir = d
-                    task_id_full = d.name
-                    break
-
-        # Determine task cleanability: based on ISSUE status (not task status)
-        # Issue is done/cancelled → safe to clean; otherwise → active (protected)
-        multica_status = "cleanable"  # safe default for unknown
-        task_kind = None
-
-        if api_available:
-            # Authoritative: check issue status via API
-            issue_status = api_status_map.get(task_prefix)
-            if issue_status and issue_status not in ISSUE_TERMINAL_STATES:
-                multica_status = "active"
-        elif task_dir:
-            # Fallback: read local .gc_meta.json
-            gc_meta = task_dir / ".gc_meta.json"
-            if gc_meta.exists():
-                try:
-                    with gc_meta.open(encoding="utf-8") as f:
-                        meta = json.load(f)
-                    if not meta.get("completed_at"):
-                        multica_status = "active"
-                    task_kind = meta.get("kind")
-                except (json.JSONDecodeError, OSError):
-                    pass
-            else:
-                # No gc_meta = likely still running or orphaned
-                multica_status = "active"
-
-        # Calculate extra sizes (workspace task dir + CLI cache)
-        ws_size = dir_size(task_dir) if task_dir else 0
-        cache_dir = cli_cache_root / project["id"]
-        cache_size = dir_size(cache_dir)
-        extra_size = ws_size + cache_size
-
-        # Enrich project
-        project["multica_extra_size"] = extra_size
-        project["multica_status"] = multica_status
-        project["multica_workspace_path"] = str(task_dir) if task_dir else None
-        project["multica_cache_path"] = str(cache_dir) if cache_dir.exists() else None
-        project["size"] += extra_size
-
-        # Fix display and orphan status:
-        # _decode_claude() replaces ALL '-' with '/', mangling UUID hyphens
-        # and underscores → reconstruct the correct path from regex components.
-        # Orphan should be based on whether the workspace task dir exists,
-        # not whether the (possibly mangled) real_path exists.
-        if task_dir:
-            project["label"] = f"~/multica_workspaces/{workspace_id}/{task_id_full}"
-            project["real_path"] = str(task_dir)
-            project["orphan"] = False  # task dir exists → not orphaned
-            project["orphan_reason"] = None
-        else:
-            project["label"] = f"~/multica_workspaces/{workspace_id}/{task_prefix}…（任务目录已清理）"
-            project["orphan"] = True  # task dir gone → truly orphaned
-            project["orphan_reason"] = "missing_workdir"
-
-        # Enrich sessions
-        for session in project["sessions"]:
-            session["extra"]["multica"] = {
-                "workspace_id": workspace_id,
-                "task_id": task_id_full,
-                "task_prefix": task_prefix,
-                "status": multica_status,
-                "task_kind": task_kind,
-            }
-
-        # Count non-orphan sessions by status
-        # (orphan sessions are already tracked in orphan_session_count;
-        #  the orphan bulk clean also handles Multica extras via dispatch)
-        if not project.get("orphan"):
-            if multica_status == "cleanable":
-                cleanable_count += project["session_count"]
-            else:
-                active_count += project["session_count"]
-
-    agent["multica_cleanable_count"] = cleanable_count
-    agent["multica_active_count"] = active_count
 
 
 # ─────────────────────────── ZCode ───────────────────────────

@@ -186,34 +186,6 @@ in X.Xs`，方便 agent 区分「真扫到 0」vs「扫坏了」。脚本末行�
   下载临时目录、Grok 附件暂存与附件 / 链接预览缓存；「缓存」类只清空内容、保留目录。豆包
   `sdk_storage/<uid>/*.db` 是 SQLCipher 加密消息库（含登录 / 设置），不碰。
 
-**Multica 增强**：当 Claude Code 的项目目录匹配 Multica workspace 模式（`*multica-workspaces-<ws_id>-<task_prefix>-workdir`）时，scan.py 自动：
-1. 查找对应的 `~/multica_workspaces/<ws_id>/<task_id>/` 目录，读取 `.gc_meta.json` 判断任务完成状态
-2. 查找对应的 `~/Library/Caches/claude-cli-nodejs/<project_id>/` CLI 缓存
-3. 将完成状态写入 session 的 `extra.multica` 字段（`status: "completed"|"cleanable"` + `task_kind` + 路径）
-4. 将 workspace 任务目录和 CLI 缓存的体积追加到项目 size 中
-5. 重构正确的显示路径和 orphan 判断（覆盖 `_decode_claude()` 的错误路径解码）
-6. 统计 `multica_cleanable_count` 到 agent 层
-
-两种状态（优先从 Multica API 获取 issue 状态，API 不可用时回退到本地 gc_meta）：
-- **cleanable**：issue 已终态（done/cancelled），任务不再需要，可安全一键清理（不显示 badge）
-- **active**：issue 未终态（backlog/todo/in_progress/in_review/blocked 等），任务可能仍在使用，不纳入一键清理
-
-判断逻辑：以 **issue 状态**而非 task 状态为准——即使 task 已 completed，只要 issue 还没 done，对应的 Claude 会话就不应被清理。
-
-API 调用方式：
-1. 读取 `~/.multica/config.json` 获取 token/workspace_id/server_url
-2. `GET /api/issues` 获取所有 issue 及其状态
-3. `GET /api/agents` 获取所有 agent
-4. 逐 agent `GET /api/agents/{id}/tasks` 获取完整任务列表（含 issue_id）
-5. 用 task_id 前 8 位匹配 Claude 项目目录，关联到 issue 状态
-
-报告中：
-- 可清理的 Multica 会话无特殊 badge，默认纳入一键清理
-- 不建议清理的 Multica 会话标记 ⚠️ 橙色 badge「Multica 不建议清理」，单独删除需确认，不纳入一键清理
-- Claude 分区新增「🧹 一键清理 N 个 Multica 可清理会话」按钮（仅 cleanable）
-- 摘要区新增 Multica 可清理/不建议清理计数
-- 删除 Multica 会话时，自动同时清理 workspace 任务目录和 CLI 缓存
-
 ### Step 1.5 固定执行：清理 Claude 全局项目配置（不问、不可选）
 
 ```bash
@@ -393,30 +365,19 @@ Agent 合计占用、占用最大的 Agent、孤儿会话总数、最该先关�
       "ghost_ui_entries": [          // 仅 codex：幽灵明细（id/title/出现的白名单 key）
         { "id": "...", "title": "...", "keys": ["projectless-thread-ids"] }
       ],
-      "multica_cleanable_count": 0,  // 仅 claude：可安全清理
-      "multica_active_count": 0,     // 仅 claude：进行中，不纳入一键清理
       "projects": [                // ← list
         {
           "id": "...", "label": "...", "real_path": "...",
           "orphan": false,
           "orphan_reason": null,       // missing_workdir | temporary_skill_runtime | null
           "session_count": 0, "size": 0,
-          "multica_status": "cleanable",    // 仅 Multica 项目：cleanable | active
-          "multica_workspace_path": "...", // 仅 Multica 项目
-          "multica_cache_path": "...",     // 仅 Multica 项目
-          "multica_extra_size": 0,         // 仅 Multica 项目
           "sessions": [            // ← list
             { "id": "...", "title": "...", "snippet": "...",
               "mtime": 0, "size": 0, "extra": {
                 "claude_kind": "session", // 真实 Claude session；0-jsonl 合成项为 orphan_dir
-                "cwd": "/path/from-jsonl-or-history-or-fallback", // 仅真实 Claude session
+                "cwd": "/path/from-jsonl-or-history-or-fallback" // 仅真实 Claude session
                 // 仅 ZCode 会话另有：task_type（interactive|subagent_child）、parent_id、
                 // archived、task_status/model（来自 v2 任务索引）、zcode_live（10 分钟内活跃）
-                "multica": {            // 仅 Multica 会话
-                  "workspace_id": "...", "task_id": "...",
-                  "task_prefix": "...", "status": "cleanable",  // cleanable | active
-                  "task_kind": "issue|autopilot_run|chat"
-                }
               }
             }
           ]
@@ -428,8 +389,7 @@ Agent 合计占用、占用最大的 Agent、孤儿会话总数、最该先关�
 ```
 
 各 Agent 的 `total_size / session_count / project_count / orphan_session_count` 已预聚合，
-摘要直接取用，不必自己累加 sessions。`multica_cleanable_count / multica_active_count`
-仅 Claude Code agent 有值，摘要中可单独呈现。
+摘要直接取用，不必自己累加 sessions。
 
 ## 与 storage-analyzer 的区别
 

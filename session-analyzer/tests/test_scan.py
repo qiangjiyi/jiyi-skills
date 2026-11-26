@@ -31,9 +31,7 @@ class ScanTest(unittest.TestCase):
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     def scan_claude(self, home: Path) -> dict:
-        with mock.patch.object(scan, "HOME", home), mock.patch.object(
-            scan, "_enrich_multica_sessions", side_effect=lambda agent: None
-        ):
+        with mock.patch.object(scan, "HOME", home):
             return scan.scan_claude()
 
     def test_jsonl_cwd_is_deterministic_and_skips_invalid_rows(self) -> None:

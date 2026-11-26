@@ -53,8 +53,7 @@
     font-family:ui-monospace,Menlo,monospace}
   .badge{font-size:11px;padding:2px 7px;border-radius:6px;white-space:nowrap}
   .badge.orphan{background:var(--orphan-bg);color:var(--orange)}
-.badge.multica{background:#e8f3ff;color:var(--accent)}
-.badge.multica-active{background:#fff7e8;color:var(--orange)}
+.badge.warn{background:#fff7e8;color:var(--orange)}
 .badge.cloud{background:#f2f3f5;color:var(--sub)}
 .badge.live{background:#e8ffea;color:var(--green)}
   .host{border-radius:10px;padding:12px 16px;font-size:14px;margin-top:10px;background:#f2f3f5}
@@ -226,13 +225,9 @@ function renderTotals(){
   const size=installed().reduce((s,a)=>s+a.total_size,0);
   const sess=installed().reduce((s,a)=>s+a.session_count,0);
   const orph=installed().reduce((s,a)=>s+(a.orphan_session_count||0),0);
-  const multicaCleanable=installed().reduce((s,a)=>s+(a.multica_cleanable_count||0),0);
-  const multicaActive=installed().reduce((s,a)=>s+(a.multica_active_count||0),0);
   ts.innerHTML=`<div><div class="k">合计占用</div><div class="v">${fmt(size)}</div></div>
     <div><div class="k">合计会话</div><div class="v">${sess}</div></div>
-    <div><div class="k">孤儿会话</div><div class="v" style="color:var(--orange)">${orph}</div></div>
-    ${multicaCleanable?`<div><div class="k">Multica 可清理</div><div class="v" style="color:var(--accent)">${multicaCleanable}</div></div>`:""}
-    ${multicaActive?`<div><div class="k">Multica 不建议清理</div><div class="v" style="color:var(--orange)">${multicaActive}</div></div>`:""}`;
+    <div><div class="k">孤儿会话</div><div class="v" style="color:var(--orange)">${orph}</div></div>`;
 }
 
 function renderSections(){
@@ -246,14 +241,10 @@ function renderSections(){
     const orphanBulk = (CFG&&CFG.enabled && a.orphan_session_count>0)
       ? `<button class="del proj orphan-bulk" data-act="orphan-bulk" style="margin-left:12px">🧹 一键清理 ${a.orphan_session_count} 个孤儿会话</button>`
       : "";
-    const multicaK = (a.multica_cleanable_count||0);
-    const multicaBulk = (CFG&&CFG.enabled && multicaK>0)
-      ? `<button class="del proj multica-bulk" data-act="multica-bulk" style="margin-left:12px">🧹 一键清理 ${multicaK} 个 Multica 可清理会话</button>`
-      : "";
     sec.appendChild(el(`<div class="shead">
       <div class="left"><div class="title">${ICON[a.key]||""} ${esc(a.name)}</div>
         <div class="root">${esc(a.root)}</div></div>
-      <div class="nums">${a.project_count} 项目 · ${a.session_count} 会话 · ${fmt(a.total_size)}${orphanBulk}${multicaBulk}</div></div>`));
+      <div class="nums">${a.project_count} 项目 · ${a.session_count} 会话 · ${fmt(a.total_size)}${orphanBulk}</div></div>`));
     if(a.running_apps && a.running_apps.length)
       sec.appendChild(el(`<div class="note run">🔴 ${esc(a.running_apps.join("、"))} 正在运行 —— 删除会被拒绝，请先退出后刷新本页。</div>`));
     else if(a.running_apps===null && (a.must_close||[]).length)
@@ -273,9 +264,6 @@ function renderSections(){
       const ob=sec.querySelector('[data-act="orphan-bulk"]');
       if(ob) ob.addEventListener("click", ev=>{ ev.preventDefault(); ev.stopPropagation();
         doBulkOrphanClean(a.key, ob); });
-      const mb=sec.querySelector('[data-act="multica-bulk"]');
-      if(mb) mb.addEventListener("click", ev=>{ ev.preventDefault(); ev.stopPropagation();
-        doBulkMulticaClean(a.key, mb); });
     }
   });
 }
@@ -304,18 +292,12 @@ function projectEl(a, pi){
     ? "⚠ 临时 Skill 运行目录已清理"
     : "⚠ 工作目录已删除";
   const orphan = p.orphan? `<span class="badge orphan">${orphanText}</span>`:"";
-  const hasMultica = p.sessions.some(s=>s.extra&&s.extra.multica);
-  const multicaBadge = hasMultica
-    ? (p.multica_status === "active"
-      ? `<span class="badge multica-active">⚠️ Multica 不建议清理</span>`
-      : "")
-    : "";
   const delBtn = (CFG&&CFG.enabled)
     ? `<button class="del proj" data-act="proj">删除整个项目</button>` : "";
   const sum=el(`<summary class="prow">
      <span class="caret">▶</span>
      <span class="plabel" title="${esc(p.label)}">${esc(p.label)}</span>
-     ${orphan}${multicaBadge}
+     ${orphan}
      <span class="pmeta">${p.session_count} 会话 · ${fmt(p.size)}</span>
      ${delBtn}</summary>`);
   det.appendChild(sum);
@@ -336,13 +318,12 @@ function sessionEl(a, pi, si){
   if(x.archived) tags+=`<span class="tag">已归档</span>`;
   if(x.task_type==="subagent_child") tags+=`<span class="tag">子代理</span>`;
   if(x.task_status) tags+=`<span class="tag">${esc(x.task_status)}</span>`;
-  if(x.zcode_live) tags+=`<span class="badge multica-active">🟢 运行中，暂不可删</span>`;
+  if(x.zcode_live) tags+=`<span class="badge warn">🟢 运行中，暂不可删</span>`;
   if(x.live) tags+=`<span class="badge live">🟢 10 分钟内活跃</span>`;
   if(x.draft) tags+=`<span class="tag">草稿</span>`;
   if(x.temp_workdir) tags+=`<span class="tag">临时目录</span>`;
   if(x.db_missing) tags+=`<span class="tag">索引缺失</span>`;
   if(x.cloud_cache) tags+=`<span class="tag">${x.empty_only?"清空内容":"整目录"}</span>`;
-  if(x.multica && x.multica.status==="active") tags+= `<span class="badge multica-active">⚠️ Multica 不建议清理</span>`;
   const delBtn=(CFG&&CFG.enabled)?`<button class="del" data-act="sess">删除</button>`:"";
   const row=el(`<div class="srow">
     <span class="stitle"><span class="id">${esc(s.id.slice(0,12))}</span>${tags}${esc(s.title)}</span>
@@ -356,20 +337,11 @@ function sessionEl(a, pi, si){
 
 async function doDelete(agent, scope, projectId, sessionId, label, hasDb, btn){
   if(!CFG||!CFG.enabled) return;
-  const proj = DATA.agents.find(x=>x.key===agent)?.projects.find(p=>p.id===projectId);
-  const isMultica = proj?.sessions?.some(s=>s.extra?.multica);
-  let bodyExtra = "";
-  if(isMultica && scope==="project"){
-    const ms = proj?.multica_status;
-    bodyExtra = ms === "active"
-      ? "\n⚠ 任务可能仍在进行中，将同时清理 Multica 工作区目录和 CLI 缓存（不建议清理）。"
-      : "\n将同时清理 Multica 工作区目录和 CLI 缓存。";
-  }
   if(!await modalConfirm({
     title: scope==="project" ? "🗑 删除整个项目？" : "🗑 删除该会话？",
     body: `<span class="${hasDb?"warn":"soft"}">${esc(label)}</span>\n${hasDb
       ? `⚠ ${esc(agentName(agent))} 会话删除不可逆：数据库行、索引、相关文件一并永久删除（不进废纸篓）。`
-      : "将移到废纸篓（可逆）。"}${bodyExtra}`,
+      : "将移到废纸篓（可逆）。"}`,
     confirmText: "删除", danger: hasDb,
   })) return;
   btn.disabled=true; btn.textContent="处理中…";
@@ -416,34 +388,6 @@ async function doBulkOrphanClean(agent, btn){
     }catch(e){ fail++; toast(`${orphanIds[i]}: ${e.message}`,true); }
   }
   toast(`孤儿清理完成：成功 ${ok} 项${fail?` / 失败 ${fail} 项`:""}（共 ${totalFiles} 个文件/目录）`);
-  render();
-}
-
-async function doBulkMulticaClean(agent, btn){
-  if(!CFG||!CFG.enabled) return;
-  const a = DATA.agents.find(x=>x.key===agent); if(!a) return;
-  const multicaIds = a.projects.filter(p=>p.multica_status==="cleanable" && !p.orphan).map(p=>p.id);
-  if(!multicaIds.length) return;
-  if(!await modalConfirm({
-    title: `🧹 一键清理 ${multicaIds.length} 个 Multica 可清理会话？`,
-    body: `将清理 <b>${multicaIds.length}</b> 个 Multica 任务，包括 Claude 会话、工作区目录和 CLI 缓存。\n将移到废纸篓（可逆）。`,
-    confirmText: "开始清理", danger: false,
-  })) return;
-  btn.disabled=true;
-  let ok=0, fail=0, totalFiles=0;
-  for(let i=0; i<multicaIds.length; i++){
-    btn.textContent = `清理中 ${i+1}/${multicaIds.length}…`;
-    try{
-      const res=await fetch(CFG.endpoint,{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({token:CFG.token,agent,scope:"project",project_id:multicaIds[i],session_id:null,mode:"trash"})});
-      const j=await res.json();
-      if(j.ok){
-        applyDelete(agent,"project",multicaIds[i],null);
-        ok++; totalFiles += (j.removed?j.removed.length:0);
-      } else { fail++; toast(`${multicaIds[i]}: ${j.error||"失败"}`,true); }
-    }catch(e){ fail++; toast(`${multicaIds[i]}: ${e.message}`,true); }
-  }
-  toast(`Multica 清理完成：成功 ${ok} 项${fail?` / 失败 ${fail} 项`:""}（共 ${totalFiles} 个文件/目录）`);
   render();
 }
 

@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Antigravity App 残留；共享的白名单文件枚举也供 agy CLI 使用。"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+from pathlib import Path
+
+import agent_common as c
+import agent_delete
+import agent_registry
+import agyhub_summaries
+import residue
+
+KEY = "antigravity"
+LAYOUT_PREFIX = "antigravity-multi-conversation-layout-v3-"
+CONVERSATION_SUFFIXES = (".pb", ".db", ".db-wal", ".db-shm", ".pb-wal", ".pb-shm")
+
+
+def _plain_path(path: Path, root: Path) -> bool:
+    """不沿软链读写 Agent 数据；未知路径不进入清理集合。"""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    current = root
+    if current.is_symlink():
+        return False
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return True
+
+
+def _summary_rows(root: Path) -> list[dict]:
+    db = root / "conversation_summaries.db"
+    if not _plain_path(db, root):
+        raise ValueError("索引路径不可读")
+    con = c.ro_connect(db)
+    if con is None:
+        raise ValueError("无法读取会话索引")
+    try:
+        rows = [dict(row) for row in con.execute("SELECT * FROM conversation_summaries")]
+        # 空表也要检查 schema，不能把未知结构当成所有会话已删除。
+        columns = {row[1] for row in con.execute("PRAGMA table_info(conversation_summaries)")}
+        if "conversation_id" not in columns:
+            raise ValueError("未知会话索引结构")
+        if any(not isinstance(row["conversation_id"], str)
+               or not c.UUID_RE.fullmatch(row["conversation_id"]) for row in rows):
+            raise ValueError("未知会话主键格式")
+        return rows
+    finally:
+        con.close()
+
+
+def _satellites(root: Path) -> dict[str, list[Path]]:
+    found: dict[str, list[Path]] = {}
+    for folder, suffixes in (("conversations", CONVERSATION_SUFFIXES),
+                             ("annotations", (".pbtxt",)),
+                             ("presence", (".lock",)), ("brain", ("",))):
+        parent = root / folder
+        if not _plain_path(parent, root) or not parent.is_dir():
+            continue
+        for path in sorted(parent.iterdir()):
+            if not _plain_path(path, root):
+                continue
+            if folder == "brain":
+                sid = path.name
+                matches = path.is_dir()
+            else:
+                suffix = next((s for s in suffixes if path.name.endswith(s)), None)
+                sid = path.name[:-len(suffix)] if suffix else ""
+                matches = path.is_file()
+            if matches and c.UUID_RE.fullmatch(sid):
+                found.setdefault(sid, []).append(path)
+    return found
+
+
+def _path_residue(key: str, sid: str | None, path: Path, root: Path,
+                  category: str = "satellite", report_only: bool = False) -> dict:
+    target = residue.path_target(path)
+    target["root"] = str(root)
+    return residue.make(key, sid, category, str(path), c.dir_size(path), True,
+                        target, report_only=report_only)
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _prune(key: str, root: Path, mode: str, result: dict) -> None:
+    # 只收当前注入 root 中的目录，绝不能因测试 home 不同而访问真实 HOME。
+    roots = [p for p in agent_delete.prune_roots().get(key, [])
+             if c.path_within(p, root) and _plain_path(p, root)]
+    # 未选择删除的会话（含空子目录）、非白名单目录都保持原样。
+    keep_paths = []
+    for parent in roots:
+        if parent.is_dir():
+            for cur, dirs, _ in os.walk(parent, followlinks=False):
+                keep_paths.extend(Path(cur) / name for name in dirs)
+    agent_delete.prune_empty_dirs(roots, mode, result["removed"], keep_paths=keep_paths)
+
+
+def _live_sources(root: Path) -> tuple[list[tuple[str, bytes]], list[dict]]:
+    records = []
+    rows = []
+    sources = 0
+    pb = root / "agyhub_summaries_proto.pb"
+    if pb.exists() or pb.is_symlink():
+        sources += 1
+        if not _plain_path(pb, root):
+            raise ValueError("索引路径不可读")
+        records = agyhub_summaries.strict_records(pb.read_bytes())
+    db = root / "conversation_summaries.db"
+    if db.exists() or db.is_symlink():
+        sources += 1
+        rows = _summary_rows(root)
+    if not sources and root.exists():
+        raise ValueError("缺少会话存活索引")
+    return records, rows
+
+
+def _live_ids(root: Path) -> set[str]:
+    records, rows = _live_sources(root)
+    return {sid for sid, _ in records} | {row["conversation_id"] for row in rows}
+
+
+def _orphan_ids(rows: list[dict], live: set[str]) -> set[str]:
+    parents = {}
+    for row in rows:
+        parent = row.get("parent_conversation_id")
+        if parent is None or parent == "":
+            continue
+        if not isinstance(parent, str) or not c.UUID_RE.fullmatch(parent):
+            raise ValueError("未知父会话主键格式")
+        parents[row["conversation_id"]] = parent
+    orphans = set()
+    while True:
+        available = live - orphans
+        missing = {sid for sid, parent in parents.items() if parent not in available}
+        if missing == orphans:
+            return orphans
+        orphans = missing
+
+
+def peer_live_ids(home: Path, peer: str) -> set[str]:
+    """App 与 CLI 会互相引用对方的会话（App 侧栏会显示 agy 建的会话），判残留时两端的
+    存活集合都要算上。peer 数据目录不存在返回空集；存在但读不了抛错（调用方按读不到处理）。"""
+    root = Path(home) / ".gemini" / peer
+    if peer == "antigravity":
+        # CLI 保守保留 App 原始引用，避免 App 的父子关系变化误删 CLI 卫星文件。
+        return _live_ids(root) if root.exists() else set()
+    db = root / "conversation_summaries.db"
+    return {row["conversation_id"] for row in _summary_rows(root)} if db.exists() else set()
+
+
+def collect(home: Path = residue.HOME) -> dict:
+    home = Path(home)
+    root = home / ".gemini" / "antigravity"
+    result = residue.empty_collect()
+    try:
+        records, rows = _live_sources(root)
+        own = {sid for sid, _ in records} | {row["conversation_id"] for row in rows}
+        files = _satellites(root)
+        live = own | peer_live_ids(home, "antigravity-cli")
+        orphans = _orphan_ids(rows, live)
+        own -= orphans
+        live -= orphans
+    except (OSError, ValueError, sqlite3.Error):
+        return residue.empty_collect(read_ok=False)
+    result["live_count"] = len(own)
+    result["live_size"] = sum(c.dir_size(path) for sid in own for path in files.get(sid, []))
+    children = {row["conversation_id"] for row in rows if row.get("parent_conversation_id")} & own
+    result["live_breakdown"] = [{"label": label, "count": count} for label, count in
+                                (("主会话", len(own - children)), ("子 Agent", len(children))) if count]
+    sizes = {}
+    for sid, raw in records:
+        sizes[sid] = sizes.get(sid, 0) + len(raw)
+    pb = root / "agyhub_summaries_proto.pb"
+    db = root / "conversation_summaries.db"
+    for sid in sorted(orphans):
+        if sid in sizes:
+            result["residues"].append(residue.make(
+                KEY, sid, "index", f"{pb} › {sid}", sizes[sid], False,
+                {"kind": "orphan_index", "path": str(pb), "root": str(root)}))
+        result["residues"].append(residue.make(
+            KEY, sid, "db_row", f"{db} › conversation_summaries", 0, False,
+            {"kind": "orphan_summary", "path": str(db), "root": str(root)}))
+    for sid, paths in files.items():
+        if sid not in live:
+            result["residues"].extend(_path_residue(KEY, sid, p, root) for p in paths)
+
+    storage = home / "Library/Application Support/Antigravity/app_storage.json"
+    deleted = set(files) - live
+    if storage.is_file() and _plain_path(storage, home):
+        try:
+            obj = json.loads(storage.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    sid = key.removeprefix(LAYOUT_PREFIX)
+                    if key.startswith(LAYOUT_PREFIX) and c.UUID_RE.fullmatch(sid) and sid not in live:
+                        deleted.add(sid)
+                        result["residues"].append(residue.make(
+                            KEY, sid, "ui_state", f"{storage} › {key}",
+                            len(json.dumps({key: value}, ensure_ascii=False).encode("utf-8")),
+                            False, {"kind": "layout_key", "path": str(storage),
+                                    "key": key, "root": str(root)}))
+        except (OSError, ValueError):
+            pass
+
+    events = root / "sidecar_data/swarm/swarm_board/events"
+    if events.is_dir() and _plain_path(events, root):
+        for path in sorted(events.glob("*.json")):
+            if not path.is_file() or not _plain_path(path, root):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+                obj = json.loads(text)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(obj, dict) or "payload" not in obj:
+                continue
+            # 只把在孤儿文件 / 布局键中确认已删的 id 当证据，不猜事件中的任意 UUID。
+            matched = sorted(sid for sid in deleted if sid in text)
+            if matched and not any(sid in text for sid in live):
+                result["residues"].append(_path_residue(
+                    KEY, matched[0], path, root, "log", report_only=True))
+    return result
+
+
+def _recheck_orphans(items: list[dict], result: dict) -> list[dict]:
+    grouped: dict[Path, set[str]] = {}
+    for item in items:
+        if not item.get("report_only") and item["target"].get("kind") in ("orphan_index", "orphan_summary"):
+            grouped.setdefault(Path(item["target"]["root"]), set()).add(item["session_id"])
+    # 同批次只复核一次，避免先删库行后丢失 proto 条目的父会话证据。
+    states = {root: collect(root.parent.parent) for root in grouped}
+    current = {root: {item["rid"] for item in state["residues"]} for root, state in states.items()}
+    kept = []
+    for item in items:
+        if item.get("report_only"):
+            continue
+        root = Path(item["target"]["root"])
+        if item["session_id"] in grouped.get(root, set()):
+            if not states[root]["read_ok"]:
+                result["failed"].append({"rid": item["rid"], "error": "无法复核孤儿会话"})
+                continue
+            if item["rid"] not in current[root]:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _clean_orphans(items: list[dict], result: dict) -> None:
+    from agents_agy_cli import _delete_rows
+
+    grouped: dict[Path, list[dict]] = {}
+    for item in items:
+        if item["target"].get("kind") in ("orphan_index", "orphan_summary"):
+            grouped.setdefault(Path(item["target"]["path"]), []).append(item)
+    for path, entries in grouped.items():
+        try:
+            if not _plain_path(path, Path(entries[0]["target"]["root"])):
+                raise ValueError("索引路径不可安全访问")
+            if entries[0]["target"]["kind"] == "orphan_index":
+                original = path.read_bytes()
+                updated, removed = agyhub_summaries.validated_remove_entries(
+                    original, {item["session_id"] for item in entries})
+                if removed:
+                    if path.read_bytes() != original:
+                        raise ValueError("会话索引已变化")
+                    _write_bytes_atomic(path, updated)
+                    result["cleaned"] += len(removed)
+                    result["hard_deleted"] += len(removed)
+            else:
+                for item in entries:
+                    try:
+                        _delete_rows(path, item["session_id"], result)
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        result["failed"].append({"rid": item["rid"], "error": type(exc).__name__})
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            result["failed"].extend({"rid": item["rid"], "error": type(exc).__name__} for item in entries)
+
+
+def clean(residues: list[dict], mode: str = "trash") -> dict:
+    agent_registry.require_closed(KEY)
+    if mode not in ("trash", "rm"):
+        raise ValueError("未知清理模式")
+    result = residue.make_result()
+    residues = _recheck_orphans(residues, result)
+    rest = residue.clean_path_residues(residues, mode, result)
+    _clean_orphans(rest, result)
+    grouped: dict[Path, list[dict]] = {}
+    for item in rest:
+        if item["target"].get("kind") == "layout_key":
+            grouped.setdefault(Path(item["target"]["path"]), []).append(item)
+    for path, items in grouped.items():
+        try:
+            original = path.read_text(encoding="utf-8")
+            obj = json.loads(original)
+            if not isinstance(obj, dict):
+                raise ValueError("未知布局缓存结构")
+            keys = {item["target"]["key"] for item in items} & obj.keys()
+            if keys:
+                for key in keys:
+                    del obj[key]
+                c.write_json_atomic(path, obj, like_text=original)
+                result["cleaned"] += len(keys)
+                result["hard_deleted"] += len(keys)
+        except (OSError, ValueError) as exc:
+            result["failed"].extend({"rid": item["rid"], "error": type(exc).__name__}
+                                    for item in items)
+    roots = {Path(item["target"]["root"]) for item in residues if not item.get("report_only")}
+    for root in roots:
+        _prune(KEY, root, mode, result)
+    return result

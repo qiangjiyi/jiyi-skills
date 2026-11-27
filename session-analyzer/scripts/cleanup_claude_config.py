@@ -14,11 +14,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scan as scan_module  # noqa: E402
+import residue_claude  # noqa: E402
 
 
 HOME = Path.home()
 CONFIG_NAME = ".claude.json"
-BACKUP_SUFFIX = ".session-analyzer.bak"
 MARKER_SUFFIX = ".claude-config-clean"
 
 
@@ -32,7 +32,6 @@ class CleanupError(Exception):
 class CleanupResult:
     removed: int
     live_cwds: int
-    backup_created: bool
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -117,7 +116,7 @@ def _snapshot_sessions(snapshot_path: Path, home: Path) -> dict[tuple[str, str],
                 raise CleanupError("invalid_scan_snapshot")
             extra = session["extra"]
             kind = extra.get("claude_kind")
-            if kind == "orphan_dir":
+            if kind in ("orphan_dir", "desktop_deleted"):
                 continue
             sid = session.get("id")
             cwd = extra.get("cwd")
@@ -137,6 +136,10 @@ def _snapshot_sessions(snapshot_path: Path, home: Path) -> dict[tuple[str, str],
 
 
 def _current_sessions(home: Path) -> dict[tuple[str, str], str]:
+    try:
+        desktop_live, desktop_deleted = residue_claude.desktop_session_ids(home)
+    except (OSError, ValueError):
+        raise CleanupError("session_state_changed") from None
     projects_dir = home / ".claude" / "projects"
     if not projects_dir.exists():
         return {}
@@ -151,6 +154,8 @@ def _current_sessions(home: Path) -> dict[tuple[str, str], str]:
             fallback = scan_module._resolve_claude_path(project_dir.name)
             for path in sorted(project_dir.glob("*.jsonl")):
                 sid = path.stem
+                if residue_claude.session_kind(sid, desktop_live, desktop_deleted) == "desktop_deleted":
+                    continue
                 cwd = scan_module._claude_jsonl_cwd(path) or history.get(sid, "") or fallback
                 if not cwd:
                     raise CleanupError("session_state_changed")
@@ -290,14 +295,13 @@ def cleanup(snapshot_path: Path, home: Path | None = None) -> CleanupResult:
         raise CleanupError("session_state_changed")
     live_cwds = set(initial_sessions.values())
     config_path = base / CONFIG_NAME
-    backup_path = base / f"{CONFIG_NAME}{BACKUP_SUFFIX}"
 
     try:
         baseline = _read_bytes(config_path)
     except FileNotFoundError:
         if _current_sessions(base) != initial_sessions or config_path.exists():
             raise CleanupError("concurrent_change")
-        result = CleanupResult(removed=0, live_cwds=len(live_cwds), backup_created=False)
+        result = CleanupResult(removed=0, live_cwds=len(live_cwds))
         _write_success_marker(snapshot_path, base, "missing")
         return result
     except OSError:
@@ -314,7 +318,7 @@ def cleanup(snapshot_path: Path, home: Path | None = None) -> CleanupResult:
             raise CleanupError("concurrent_change") from None
         if final_current != baseline:
             raise CleanupError("concurrent_change")
-        result = CleanupResult(removed=0, live_cwds=len(live_cwds), backup_created=False)
+        result = CleanupResult(removed=0, live_cwds=len(live_cwds))
         _write_success_marker(snapshot_path, base, hashlib.sha256(final_current).hexdigest())
         return result
 
@@ -326,55 +330,34 @@ def cleanup(snapshot_path: Path, home: Path | None = None) -> CleanupResult:
         raise CleanupError("concurrent_change")
     filtered, removed = _filter_projects(_parse_config(latest), live_cwds)
     if removed == 0:
-        result = CleanupResult(removed=0, live_cwds=len(live_cwds), backup_created=False)
+        result = CleanupResult(removed=0, live_cwds=len(live_cwds))
         _write_success_marker(snapshot_path, base, hashlib.sha256(latest).hexdigest())
         return result
 
     replacement = (json.dumps(filtered, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     try:
-        backup_temp = _write_temp(backup_path.parent, f".{backup_path.name}.", latest)
+        config_temp = _write_temp(config_path.parent, f".{config_path.name}.", replacement)
     except OSError:
-        raise CleanupError("backup_error") from None
+        raise CleanupError("write_error") from None
     try:
         try:
-            config_temp = _write_temp(config_path.parent, f".{config_path.name}.", replacement)
+            final_current = _read_bytes(config_path)
         except OSError:
-            raise CleanupError("write_error") from None
+            raise CleanupError("concurrent_change") from None
+        if final_current != baseline:
+            raise CleanupError("concurrent_change")
+        _parse_config(final_current)
+        if _current_sessions(base) != initial_sessions:
+            raise CleanupError("session_state_changed")
         try:
-            try:
-                final_current = _read_bytes(config_path)
-            except OSError:
-                raise CleanupError("concurrent_change") from None
-            if final_current != baseline:
-                raise CleanupError("concurrent_change")
-            _parse_config(final_current)
-            if _current_sessions(base) != initial_sessions:
-                raise CleanupError("session_state_changed")
-            try:
-                os.replace(config_temp, config_path)
-                try:
-                    os.replace(backup_temp, backup_path)
-                except OSError:
-                    try:
-                        rollback_temp = _write_temp(config_path.parent, f".{config_path.name}.rollback.", latest)
-                        os.replace(rollback_temp, config_path)
-                    except OSError:
-                        raise CleanupError("rollback_error") from None
-                    finally:
-                        if "rollback_temp" in locals():
-                            rollback_temp.unlink(missing_ok=True)
-                    raise CleanupError("backup_error") from None
-                _fsync_directory(config_path.parent)
-            except CleanupError:
-                raise
-            except OSError:
-                raise CleanupError("atomic_replace_error") from None
-        finally:
-            config_temp.unlink(missing_ok=True)
+            os.replace(config_temp, config_path)
+            _fsync_directory(config_path.parent)
+        except OSError:
+            raise CleanupError("atomic_replace_error") from None
     finally:
-        backup_temp.unlink(missing_ok=True)
+        config_temp.unlink(missing_ok=True)
 
-    result = CleanupResult(removed=removed, live_cwds=len(live_cwds), backup_created=True)
+    result = CleanupResult(removed=removed, live_cwds=len(live_cwds))
     try:
         _write_success_marker(
             snapshot_path,
@@ -402,7 +385,7 @@ def main() -> int:
     if result.removed:
         print(
             f"[claude-config] completed: removed={result.removed} "
-            f"live_cwds={result.live_cwds} backup=created",
+            f"live_cwds={result.live_cwds}",
             file=sys.stderr,
         )
     else:

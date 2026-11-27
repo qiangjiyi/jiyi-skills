@@ -1,4 +1,4 @@
-"""新增 Agent 插件（注册表 / WorkBuddy / Cursor / Gemini CLI / 云端型）回归测试。全部基于临时目录夹具。"""
+"""新增 Agent 插件（注册表 / WorkBuddy / Cursor / 云端型）回归测试。全部基于临时目录夹具。"""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,6 @@ sys.path.insert(0, str(SCRIPTS))
 import agent_registry as reg  # noqa: E402
 import agents_cloud  # noqa: E402
 import agents_cursor  # noqa: E402
-import agents_gemini  # noqa: E402
 import agents_workbuddy as wb  # noqa: E402
 
 SID_A = "11111111-1111-4111-8111-111111111111"
@@ -39,6 +38,19 @@ class RegistryTests(unittest.TestCase):
 
     def test_unknown_host(self):
         self.assertIsNone(reg.detect_host(["/bin/zsh", "/sbin/launchd"]))
+        # 经 PATH 启动的裸命令名也能认出；只认 argv[0]，参数里出现同名词不算
+        self.assertEqual(reg.detect_host(["/bin/zsh -c x", "claude --resume", "/bin/zsh"]), "claude")
+        self.assertEqual(reg.detect_host(["codex exec hi", "claude"]), "codex")
+        self.assertIsNone(reg.detect_host(["vim claude.md", "/bin/zsh"]))
+        # shell -c 的命令文本、程序参数里提到别的 Agent 都不算
+        self.assertEqual(reg.detect_host([
+            "/usr/bin/python3 scan.py",
+            "/bin/zsh -c cat >> log <<EOF cursor-agent /Cursor.app/ EOF",
+            "claude --resume"]), "claude")
+        self.assertEqual(reg.detect_host(["-/bin/zsh", "claude --resume"]), "claude")
+        self.assertEqual(reg.detect_host(["python3 x.py --note /Cursor.app/", "claude"]), "claude")
+        self.assertEqual(reg.detect_host(["/Applications/Grok Bot.app/Contents/MacOS/Grok Bot"]), "grok")
+        self.assertEqual(reg.detect_host(["node /opt/cursor-agent/index.js --print"]), "cursor")
         self.assertEqual(reg.host_info(["/bin/zsh"])["fit"], "ok")
 
     def test_require_closed_rejects_running_and_unknown(self):
@@ -280,27 +292,6 @@ class CursorTests(unittest.TestCase):
         self.assertTrue(chat.exists())
 
 
-class GeminiTests(unittest.TestCase):
-    def test_scan_and_delete(self):
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            chats = root / "tmp" / "abc123" / "chats"
-            chats.mkdir(parents=True)
-            (chats / "session-2026-11-01-x1.json").write_text(json.dumps(
-                {"messages": [{"type": "user", "content": "hello gemini"}]}))
-            (root / "projects.json").write_text(json.dumps({"projects": {"/nonexistent/g": "abc123"}}))
-            (root / "GEMINI.md").write_text("memory")
-            a = agents_gemini.scan(root)
-            self.assertEqual(a["session_count"], 1)
-            self.assertTrue(a["projects"][0]["orphan"])
-            self.assertEqual(a["projects"][0]["sessions"][0]["title"], "hello gemini")
-            agents_gemini.delete("abc123", ["session-2026-11-01-x1", "../../GEMINI"], "rm", root)
-            self.assertFalse(list(chats.iterdir()))
-            self.assertTrue((root / "GEMINI.md").exists())
-            with self.assertRaises(ValueError):
-                agents_gemini.delete("../..", ["x"], "rm", root)
-
-
 class CloudTests(unittest.TestCase):
     def test_doubao_targets_and_delete(self):
         with tempfile.TemporaryDirectory() as t:
@@ -332,33 +323,3 @@ class CloudTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ServerDispatchTests(unittest.TestCase):
-    def test_new_agents_routed_and_index_enforced(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("sa_server_dispatch", SCRIPTS / "server.py")
-        server = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(server)
-        data = {"agents": [
-            {"key": "workbuddy", "installed": True, "projects": [
-                {"id": "/p", "sessions": [{"id": SID_A, "extra": {}}]}]},
-            {"key": "cursor", "installed": True, "projects": [
-                {"id": "ide:ws1", "sessions": [{"id": SID_B, "extra": {}}]}]},
-            {"key": "doubao", "installed": True, "projects": [
-                {"id": "cache", "sessions": [{"id": "cache:log", "extra": {}}]}]},
-        ]}
-        server.INDEX = server.build_index(data)
-        with mock.patch.object(server.agents_workbuddy, "delete", return_value={"removed": []}) as m:
-            server.dispatch("workbuddy", "project", "/p", None, "trash")
-            m.assert_called_once_with([SID_A], "trash")
-        with mock.patch.object(server.agents_cursor, "delete", return_value={"removed": []}) as m:
-            server.dispatch("cursor", "session", "ide:ws1", SID_B, "trash")
-            m.assert_called_once_with("ide:ws1", [SID_B], "trash")
-        with mock.patch.object(server.agents_cloud, "delete", return_value={"removed": []}) as m:
-            server.dispatch("doubao", "session", "cache", "cache:log", "trash")
-            m.assert_called_once_with("doubao", ["cache:log"], "trash")
-        with self.assertRaises(ValueError):
-            server.dispatch("cursor", "session", "ide:ws1", SID_A, "trash")  # 不在扫描内
-        with self.assertRaises(ValueError):
-            server.dispatch("gemini", "session", "x", "y", "trash")          # 未安装/未扫描

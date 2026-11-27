@@ -326,7 +326,7 @@ def prune_ui_state_file(
     drop_ids: set[str],
     *,
     require_app_quit: bool = True,
-    backup: bool = True,
+    backup: bool = False,
 ) -> dict:
     """带全门禁的剪除写路径。drop_ids 必须来自「确证删除的会话 id」或「ghost_entries()
     的实时计算结果」，调用方不得把非白名单来源的 uuid 混进来。

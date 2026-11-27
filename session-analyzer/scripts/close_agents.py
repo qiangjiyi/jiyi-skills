@@ -2,7 +2,7 @@
 """删除前关闭「运行中会回写会话数据」的 Agent App（清单来自 agent_registry）。
 
 当前需要关闭：ChatGPT（内嵌 Codex，含遗留独立 Codex App）、Antigravity、WorkBuddy、Cursor、
-豆包、Grok Bot——只关已安装的。Claude Code / ZCode / Gemini CLI 不需要关。
+豆包、Grok Bot——只关已安装的。Claude Code / ZCode 不需要关。
 
 铁律：
 - **永不关闭宿主。** 当前 skill 跑在哪个 Agent 里（进程祖先链判定），那个 App 一律跳过，

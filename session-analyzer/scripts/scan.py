@@ -28,11 +28,13 @@ from urllib.parse import unquote
 
 import agent_registry
 import agents_cloud
+import agents_agy_cli
 import agents_cursor
-import agents_gemini
 import agents_workbuddy
 import agyhub_summaries
 import codex_ui_state
+import guard
+import residue
 
 HOME = Path.home()
 
@@ -397,6 +399,8 @@ def _claude_jsonl_cwd(jsonl: Path) -> str | None:
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(d, dict):
+                    continue
                 cwd = d.get("cwd")
                 if isinstance(cwd, str) and cwd.strip():
                     counts[cwd.strip()] += 1
@@ -434,6 +438,8 @@ def _claude_orphan_reason(paths: list[str], orphan: bool) -> str | None:
 
 
 def scan_claude() -> dict:
+    import residue_claude
+
     root = HOME / ".claude"
     projects_dir = root / "projects"
     history = root / "history.jsonl"
@@ -448,6 +454,7 @@ def scan_claude() -> dict:
     if not agent["installed"]:
         return agent
 
+    desktop_live, desktop_deleted = residue_claude.desktop_session_ids(HOME)
     # sessionId -> history 记录的项目路径；session JSONL 自带 cwd 时优先使用
     sid_to_project = _claude_history_projects(history)
 
@@ -483,6 +490,7 @@ def scan_claude() -> dict:
         fallback_path = _resolve_claude_path(pdir.name)
         for f in jsonls:
             sid = f.stem
+            kind = residue_claude.session_kind(sid, desktop_live, desktop_deleted)
             session_path = _claude_jsonl_cwd(f) or sid_to_project.get(sid, "") or fallback_path
             if session_path:
                 project_paths.append(session_path)
@@ -497,7 +505,10 @@ def scan_claude() -> dict:
                 "snippet": snip,
                 "mtime": mtime_of(f),
                 "size": size,
-                "extra": {"claude_kind": "session", "cwd": session_path},
+                "extra": {
+                    "claude_kind": "desktop_deleted" if kind == "desktop_deleted" else "session",
+                    "cwd": session_path,
+                },
             })
         real_path = _choose_claude_project_path(project_paths) or fallback_path
         orphan = bool(project_paths) and not any(_path_exists(path) for path in project_paths)
@@ -522,6 +533,8 @@ def _claude_history_projects(history: Path) -> dict[str, str]:
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(d, dict):
+                    continue
                 sid, proj = d.get("sessionId"), d.get("project")
                 if sid and proj and sid not in mapping:
                     mapping[sid] = proj
@@ -530,7 +543,7 @@ def _claude_history_projects(history: Path) -> dict[str, str]:
     return mapping
 
 
-def _claude_snippet(jsonl: Path) -> str:
+def _claude_snippet(jsonl: Path, *, user_only: bool = False) -> str:
     """Return a short human label for a Claude Code jsonl session.
 
     Reads **line by line**, returning at the first usable text — the fixed
@@ -617,6 +630,8 @@ def _claude_snippet(jsonl: Path) -> str:
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(d, dict):
+                    continue
 
                 # Sidecar metadata rows (ai-title / last-prompt) carry a usable label
                 # even for sessions that have no user/assistant message rows at all.
@@ -632,6 +647,8 @@ def _claude_snippet(jsonl: Path) -> str:
                 if d.get("isMeta"):
                     continue
                 if d.get("type") in SKIP_TYPES:
+                    continue
+                if user_only and d.get("type") != "user":
                     continue
 
                 c = _msg_content(d)
@@ -955,14 +972,40 @@ def _write_json_out(path: Path, text: str) -> None:
 SCANNERS = (
     ("codex", lambda: scan_codex()),
     ("antigravity", lambda: scan_antigravity()),
+    ("antigravity_cli", lambda: agents_agy_cli.scan()),
     ("claude", lambda: scan_claude()),
     ("zcode", lambda: scan_zcode()),
     ("workbuddy", lambda: agents_workbuddy.scan()),
     ("cursor", lambda: agents_cursor.scan()),
-    ("gemini", lambda: agents_gemini.scan()),
     ("doubao", lambda: agents_cloud.scan("doubao")),
     ("grok", lambda: agents_cloud.scan("grok")),
 )
+
+
+SCHEMA = 2
+
+
+def _attach_residues(key: str, a: dict) -> None:
+    """v2：给 agent dict 补 live / guard / residues / cli_sessions（见 residue.py 契约）。
+
+    只读；guard 只读基线、不在扫描时更新（基线只在清理通过或用户确认后更新）。
+    """
+    if not a.get("installed"):
+        c = residue.empty_collect()
+    else:
+        try:
+            c = residue.collect_agent(key)
+        except Exception as e:  # collector 坏了：按读不到存活集合处理，guard 会拦截清理
+            c = residue.empty_collect(read_ok=False)
+            a["residue_error"] = e.__class__.__name__
+    a["live"] = {"count": c["live_count"], "size": c["live_size"],
+                 "breakdown": c.get("live_breakdown", [])}
+    a["residues"] = c["residues"]
+    a["cli_sessions"] = c["cli_sessions"]
+    a["guard"] = guard.check(key, c["live_count"], c["read_ok"]) if a.get("installed") else \
+        {"ok": True, "reason": None, "previous_count": None}
+    a["residue_count"] = sum(1 for r in c["residues"] if not r["report_only"])
+    a["residue_size"] = sum(r["size"] for r in c["residues"] if not r["report_only"])
 
 
 def main() -> int:
@@ -992,8 +1035,10 @@ def main() -> int:
                  "project_count": 0, "session_count": 0, "total_size": 0,
                  "orphan_session_count": 0}
         a.update(agent_registry.meta_for(key))
+        _attach_residues(key, a)
         agents.append(a)
     out = {
+        "schema": SCHEMA,
         "generated_at": int(start),
         "scan_seconds": round(time.time() - start, 1),
         "home": str(HOME),
@@ -1007,6 +1052,12 @@ def main() -> int:
     total_size = sum(a["total_size"] for a in agents)
     host = out["host"]
     print(f"[scan] host={host['name']} fit={host['fit']}", file=sys.stderr)
+    print(
+        f"[scan] residues={sum(a['residue_count'] for a in agents)} "
+        f"residue_size={sum(a['residue_size'] for a in agents)} "
+        f"guard_blocked={[a['key'] for a in agents if not a['guard']['ok']]}",
+        file=sys.stderr,
+    )
     print(
         f"[scan] agents={sum(1 for a in agents if a['installed'])} "
         f"sessions={total_sessions} orphans={total_orphans} "

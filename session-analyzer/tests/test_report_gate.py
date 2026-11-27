@@ -33,7 +33,7 @@ cleanup = sys.modules["cleanup_claude_config"]
 class ReportGateTest(unittest.TestCase):
     def write_snapshot(self, directory: Path) -> Path:
         path = directory / "snapshot.json"
-        path.write_text(json.dumps({"home": str(directory), "agents": []}))
+        path.write_text(json.dumps({"schema": 2, "home": str(directory), "agents": []}))
         path.chmod(0o600)
         return path
 

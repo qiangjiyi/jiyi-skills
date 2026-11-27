@@ -15,7 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cleanup_claude_config  # noqa: E402
-import codex_ui_state  # noqa: E402
+import agent_registry  # noqa: E402
+import app_icons  # noqa: E402
 
 # HTML template (relative to this file: ../assets/report_template.html).
 TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "report_template.html"
@@ -28,10 +29,13 @@ def render_readonly(data: dict) -> str:
     file:// page can't reach the local server anyway. For one-click cleanup,
     serve the same template via server.py (which injects a real config).
     """
+    if not isinstance(data, dict) or data.get("schema") != 2:
+        raise ValueError("快照版本不支持，请重新扫描（需要 schema=2）。")
     with open(TEMPLATE, encoding="utf-8") as f:
         tpl = f.read()
-    # 幽灵计数/明细在构建时实时重算（快照可能早于此前的清扫步骤，旧计数会虚高误导）
-    blob = json.dumps(codex_ui_state.refresh_codex_ghosts(data), ensure_ascii=False)
+    agent_registry.refresh_running(data)
+    data["icons"] = app_icons.icons_for(data.get("agents", []))
+    blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     return tpl.replace("__REPORT_DATA__", blob).replace("__DELETE_CONFIG__", "null")
 
 
@@ -46,9 +50,13 @@ def main():
     out = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser(
         "~/Desktop/session-report.html")
 
-    with open(src, encoding="utf-8") as f:
-        data = json.load(f)
-    html = render_readonly(data)
+    try:
+        with open(src, encoding="utf-8") as f:
+            data = json.load(f)
+        html = render_readonly(data)
+    except ValueError:
+        print("报告已阻止：快照版本或格式不支持，请重新扫描（需要 schema=2）。", file=sys.stderr)
+        sys.exit(1)
 
     with open(out, "w", encoding="utf-8") as f:
         f.write(html)

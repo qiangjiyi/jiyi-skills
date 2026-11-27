@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""ZCode / WorkBuddy / Cursor / 云端缓存的只读残留检测与定点清理。
+
+不调用 v1 的会话删除入口：它们会展开子会话、删除存活集合，超出残留清理范围。
+clean 只接受本进程 collect 的条目，并重新检测；SQLite / JSON 硬删前备份整文件。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import agent_common as c
+import agent_delete
+import agent_registry
+import agents_cloud
+import agents_cursor
+import agents_workbuddy as wb
+import residue
+
+KEYS = ("zcode", "workbuddy", "cursor", "doubao", "grok")
+ZCODE_DIRS = ("artifacts", "exec", "image-cache", "agents")
+ZCODE_TABLES = ("part", "message", "session_entry")
+# clean 没有 home 参数；保存最近一次只读扫描的来源和条目白名单。
+_SCANS: dict[str, tuple[Path, dict]] = {}
+
+
+def _safe_path(path: Path, home: Path) -> bool:
+    """白名单路径也不能经符号链接跳出数据树。"""
+    try:
+        relative = path.relative_to(home)
+    except ValueError:
+        return False
+    current = home
+    for name in relative.parts:
+        current = current / name
+        if current.is_symlink():
+            return False
+    return True
+
+
+def _rows(db: Path, table: str, home: Path, *, required: bool = False) -> list[dict]:
+    if not _safe_path(db, home):
+        raise ValueError("数据库路径不安全")
+    if not db.exists():
+        if required:
+            raise ValueError("存活集合不存在")
+        return []
+    con = c.ro_connect(db)
+    if con is None:
+        raise ValueError("数据库不可读")
+    try:
+        if not c.table_exists(con, table):
+            if required:
+                raise ValueError("存活集合结构未知")
+            return []
+        return [dict(r) for r in con.execute(f'SELECT * FROM "{table}"')]
+    finally:
+        con.close()
+
+
+def _add_path(out: dict, key: str, sid: str | None, category: str,
+              path: Path, home: Path) -> None:
+    if _safe_path(path, home) and path.exists():
+        out["residues"].append(residue.make(
+            key, sid, category, str(path), c.dir_size(path), True,
+            residue.path_target(path)))
+
+
+def _add_rows(out: dict, key: str, db: Path, table: str, column: str,
+              value: str, sid: str, rows: list[dict], **extra) -> None:
+    target = {"kind": "sqlite", "path": str(db), "table": table,
+              "column": column, "value": value, **extra}
+    size = sum(len(str(r.get("data") or r.get("value") or "").encode()) for r in rows)
+    location = f"{db} › {table}"
+    if column == "key":
+        location += f" › {value}"
+    out["residues"].append(residue.make(
+        key, sid, "index" if table == "tasks" else "db_row",
+        location, size, False, target))
+
+
+def _recent_path(path: Path, cutoff: float) -> bool:
+    """目录本身与后代文件都检查，不能只看父目录 mtime。读不到则保护。"""
+    try:
+        if path.stat().st_mtime >= cutoff:
+            return True
+        if path.is_dir():
+            for root, dirs, files in os.walk(path, followlinks=False, onerror=_raise_oserror):
+                for name in dirs + files:
+                    child = Path(root) / name
+                    if child.is_symlink() or child.stat().st_mtime >= cutoff:
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _raise_oserror(error):
+    raise error
+
+
+def _recent_row(row: dict, db: Path, cutoff: float) -> bool:
+    # 已知时间均为 Unix 毫秒；无可用逐行时间时按库文件时间保守保护。
+    stamps = [row[k] for k in ("time_updated", "time_created", "updated_at", "created_at")
+              if isinstance(row.get(k), (int, float)) and row[k] > 0]
+    if stamps:
+        return max(stamps) / 1000 >= cutoff
+    return any(p.exists() and p.stat().st_mtime >= cutoff
+               for p in (db, Path(str(db) + "-wal")))
+
+
+def _collect_zcode(home: Path) -> dict:
+    out = residue.empty_collect()
+    root = home / ".zcode" / "cli"
+    db = root / "db" / "db.sqlite"
+    tasks_db = home / ".zcode" / "v2" / "tasks-index.sqlite"
+    if not root.exists() and not tasks_db.exists():
+        return out
+    sessions = _rows(db, "session", home, required=True)
+    live = {r["id"] for r in sessions}
+    out["live_count"] = len(live)
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    active = set(live)
+    paths = []
+    for sub in ZCODE_DIRS:
+        base = root / sub
+        if _safe_path(base, home) and base.is_dir():
+            paths.extend((p.name, "satellite", p) for p in base.iterdir()
+                         if agent_delete.ZCODE_SESS_RE.fullmatch(p.name))
+    base = root / "rollout"
+    if _safe_path(base, home) and base.is_dir():
+        for p in base.glob("model-io-sess_*.jsonl"):
+            sid = p.name[len("model-io-"):-len(".jsonl")]
+            if agent_delete.ZCODE_SESS_RE.fullmatch(sid):
+                paths.append((sid, "log", p))
+    for sid, _, p in paths:
+        if not _safe_path(p, home) or _recent_path(p, cutoff):
+            active.add(sid)
+        if sid in live:
+            out["live_size"] += c.dir_size(p)
+
+    tables = []
+    for table in ZCODE_TABLES:
+        rows = _rows(db, table, home)
+        tables.append((db, table, "session_id", rows))
+    tasks = _rows(tasks_db, "tasks", home)
+    # deleted 是 v1 的删除标记，不把标记本身作为孤儿清掉。
+    tables.append((tasks_db, "tasks", "task_id", [r for r in tasks if r["deleted"] == 0]))
+    for path, table, column, rows in tables:
+        for row in rows:
+            sid = row[column]
+            if _recent_row(row, path, cutoff):
+                active.add(sid)
+            if sid in live and table != "tasks":
+                out["live_size"] += len(str(row.get("data") or "").encode())
+
+    # 子代理 transcript 在父 agents/<id>/ 下；父行缺失时也保住仍存活的子代理。
+    active.update(r.get("parent_id") for r in sessions if r.get("parent_id"))
+    for sid, category, path in paths:
+        if sid not in active:
+            _add_path(out, "zcode", sid, category, path, home)
+    for path, table, column, rows in tables:
+        groups = defaultdict(list)
+        for row in rows:
+            sid = row[column]
+            if isinstance(sid, str) and sid.startswith("sess_") and sid not in active:
+                groups[sid].append(row)
+        for sid, group in groups.items():
+            _add_rows(out, "zcode", path, table, column, sid, sid, group)
+    return out
+
+
+def _json_indexes(root: Path):
+    for path in root.glob("*/sidebar-list-snapshot.json"):
+        yield path, "items", "id"
+    path = root / "app" / "sessions.json"
+    if path.exists():
+        yield path, "sessions", "conversationId"
+    for path in (root / "storage").rglob("conversationContextUsage.json"):
+        yield path, None, None
+
+
+def _collect_workbuddy(home: Path) -> dict:
+    out = residue.empty_collect()
+    root = home / ".workbuddy"
+    db = root / "workbuddy.db"
+    rows = _rows(db, "sessions", home, required=db.exists())
+    live = {r["id"] for r in rows}
+    # 云端 sessions 行也计入存活集合，不能按 v1 的展示规则忽略它们。
+    jsonl = wb._jsonl_index(root)
+    live.update(jsonl)
+    out["live_count"] = len(live)
+    for sid in live:
+        if isinstance(sid, str) and c.UUID_RE.fullmatch(sid):
+            out["live_size"] += sum(c.dir_size(p) for p in wb._session_paths(root, sid)
+                                    if _safe_path(p, home))
+    for sub in wb.SATELLITE_DIRS:
+        base = root / sub
+        if _safe_path(base, home) and base.is_dir():
+            for path in base.iterdir():
+                if c.UUID_RE.fullmatch(path.name) and path.name not in live:
+                    _add_path(out, "workbuddy", path.name, "satellite", path, home)
+    for pattern in wb.SATELLITE_FILES:
+        base = root / Path(pattern).parent
+        if _safe_path(base, home):
+            for path in base.glob("*.json"):
+                if c.UUID_RE.fullmatch(path.stem) and path.stem not in live:
+                    _add_path(out, "workbuddy", path.stem, "index", path, home)
+    for path, list_key, id_key in _json_indexes(root):
+        if not _safe_path(path, home):
+            continue
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # 无法确证的 JSON 结构不碰
+        if not isinstance(obj, dict):
+            continue
+        if list_key:
+            items = obj.get(list_key)
+            if not isinstance(items, list):
+                continue
+            ids = {i[id_key] for i in items if isinstance(i, dict)
+                   and isinstance(i.get(id_key), str)}
+        else:
+            ids = set(obj)
+        for sid in sorted(ids - live):
+            if c.UUID_RE.fullmatch(sid):
+                out["residues"].append(residue.make(
+                    "workbuddy", sid, "index", str(path), 0, False,
+                    {"kind": "json_index", "path": str(path),
+                     "list_key": list_key, "id_key": id_key}))
+
+    used = {r.get("cwd") for r in rows} | {cwd for _, cwd in jsonl.values()}
+    # 有会话而工作目录未知时，不能证明临时目录无人使用。
+    if live and (not used or None in used or "" in used):
+        return out
+    parent = home / "WorkBuddy"
+    if _safe_path(parent, home) and parent.is_dir():
+        for wd in parent.iterdir():
+            if (not wb.TEMP_WORKDIR_RE.fullmatch(wd.name) or not wd.is_dir()
+                    or not _safe_path(wd, home)):
+                continue
+            if any(wd == Path(cwd) or wd in Path(cwd).parents for cwd in used if cwd):
+                continue
+            memory = wd / ".workbuddy" / "memory"
+            if memory.is_symlink() or wb._memory_has_content(memory):
+                for child in wd.iterdir():
+                    if child.name == ".workbuddy":
+                        for sub in child.iterdir():
+                            if sub.name != "memory":
+                                _add_path(out, "workbuddy", None, "output_dir", sub, home)
+                    else:
+                        _add_path(out, "workbuddy", None, "output_dir", child, home)
+            else:
+                _add_path(out, "workbuddy", None, "output_dir", wd, home)
+    return out
+
+
+def _collect_cursor(home: Path) -> dict:
+    out = residue.empty_collect()
+    dot = home / ".cursor"
+    user = home / "Library" / "Application Support" / "Cursor" / "User"
+    paths = agents_cursor._paths(dot, user)
+    db = paths["state"]
+    headers = _rows(db, "composerHeaders", home, required=db.exists())
+    live = {r["composerId"] for r in headers}
+    # 计数只算真会话：空白窗口的草稿占位（composerId 如 empty-state-draft）不是会话，但仍在 live 里受保护
+    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "命令行": 0}
+    counted = set()
+    for r in headers:
+        cid = r["composerId"]
+        if not (isinstance(cid, str) and c.UUID_RE.fullmatch(cid)) or cid in counted:
+            continue
+        counted.add(cid)
+        label = "已归档" if r.get("isArchived") else "子 Agent" if r.get("isSubagent") else "IDE"
+        counts[label] += 1
+        # Cursor 界面只能归档不能删，IDE 会话（含已归档）都交给页面删除；子 Agent 随父会话一起删
+        ide = _cursor_ide_session(r, paths["projects"])
+        if ide is not None:
+            out["cli_sessions"].append(ide)
+    chats, transcripts = [], []
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    protected = set()
+    for chat in paths["chats"].glob("*/*"):
+        if not _safe_path(chat, home) or not chat.is_dir() or not c.UUID_RE.fullmatch(chat.name):
+            continue
+        chats.append(chat)
+        if (chat / "meta.json").exists():
+            if chat.name not in counted:
+                counted.add(chat.name)
+                counts["命令行"] += 1
+                out["cli_sessions"].append(_cursor_cli_session(chat, paths["projects"]))
+            live.add(chat.name)
+            out["live_size"] += c.dir_size(chat)
+        if _recent_path(chat, cutoff):
+            protected.add(chat.name)
+    for path in paths["projects"].glob("*/agent-transcripts/*"):
+        if _safe_path(path, home) and path.is_dir() and c.UUID_RE.fullmatch(path.name):
+            transcripts.append(path)
+            if _recent_path(path, cutoff):
+                protected.add(path.name)
+    out["live_count"] = len(counted)
+    out["live_breakdown"] = [{"label": k, "count": v} for k, v in counts.items() if v]
+    protected.update(live)
+    for row in _rows(db, "cursorDiskKV", home):
+        parts = (row["key"] or "").split(":")
+        if len(parts) < 2 or parts[0] not in agents_cursor.KV_PREFIXES:
+            continue
+        sid = parts[1]
+        if sid in live:
+            out["live_size"] += len(row.get("value") or b"") + len(row["key"])
+        if c.UUID_RE.fullmatch(sid) and sid not in protected:
+            _add_rows(out, "cursor", db, "cursorDiskKV", "key", row["key"], sid, [row])
+    search = paths["search"]
+    for table in ("conversations", "conversation_search_candidates"):
+        groups = defaultdict(list)
+        for row in _rows(search, table, home):
+            sid = row["id"]
+            if isinstance(sid, str) and c.UUID_RE.fullmatch(sid) and sid not in protected:
+                groups[sid].append(row)
+        for sid, rows in groups.items():
+            _add_rows(out, "cursor", search, table, "id", sid, sid, rows)
+    for chat in chats:
+        if chat.name not in protected:
+            _add_path(out, "cursor", chat.name, "satellite", chat, home)
+    for path in transcripts:
+        if path.name in live:
+            out["live_size"] += c.dir_size(path)
+        if path.name not in protected:
+            _add_path(out, "cursor", path.name, "satellite", path, home)
+    return out
+
+
+def _cursor_ide_session(row: dict, projects: Path) -> dict | None:
+    if row.get("isSubagent"):
+        return None
+    try:
+        value = json.loads(row.get("value") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        value = {}
+    if not isinstance(value, dict) or value.get("isDraft"):
+        return None  # 未发送的新建草稿不是会话
+    cid = row["composerId"]
+    tdirs = agents_cursor._transcript_dirs(projects, cid)
+    name = value.get("name") if isinstance(value.get("name"), str) else ""
+    title = name or (agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or "(无标题)"
+    updated = row.get("lastUpdatedAt") or row.get("createdAt") or 0
+    return {
+        "id": cid,
+        "title": ("已归档 · " if row.get("isArchived") else "界面 · ") + title,
+        "cwd": "",
+        "mtime": int(updated // 1000) if isinstance(updated, (int, float)) else 0,
+        "size": sum(c.dir_size(d) for d in tdirs),
+        "project_id": f"ide:{row.get('workspaceId') or 'empty-window'}",
+    }
+
+
+def _cursor_cli_session(chat: Path, projects: Path) -> dict:
+    """cursor-agent 会话：IDE 侧栏不显示，Cursor 自己也删不掉，交给页面单独删除。"""
+    try:
+        meta = json.loads((chat / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    tdirs = agents_cursor._transcript_dirs(projects, chat.name)
+    updated = meta.get("updatedAtMs") or meta.get("createdAtMs")
+    cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
+    return {
+        "id": chat.name,
+        "title": "命令行 · " + ((agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or "(无摘要)"),
+        "cwd": cwd,
+        # 活跃判断取 meta 时间与目录 mtime 的较新者，宁可多跳过也不误删
+        "mtime": max(int(updated // 1000) if isinstance(updated, (int, float)) else 0, c.mtime_of(chat)),
+        "size": c.dir_size(chat) + sum(c.dir_size(d) for d in tdirs),
+        "project_id": f"cli:{cwd}",
+    }
+
+
+def delete_cli_session(key: str, session_id: str, mode: str = "trash", home: Path | None = None) -> dict:
+    if key != "cursor":
+        raise ValueError("该 Agent 不支持在网页上删除会话")
+    home = Path(home or residue.HOME).absolute()
+    current = _collect(key, home)
+    sessions = [s for s in current["cli_sessions"] if s["id"] == session_id]
+    if not current["read_ok"] or len(sessions) != 1:
+        raise ValueError("该会话不是可删除的命令行会话")
+    session = sessions[0]
+    if time.time() - session["mtime"] < c.LIVE_WINDOW_MS / 1000:
+        raise ValueError("会话 10 分钟内仍有活动")
+    dot = home / ".cursor"
+    user = home / "Library" / "Application Support" / "Cursor" / "User"
+    result = residue.make_result()
+    # 界面会话要改 state.vscdb：Cursor 运行中会回写，_delete_ide 的门禁要求先退出
+    deleted = agents_cursor.delete(session["project_id"], [session_id], mode, dot=dot, user=user)
+    rows = sum(deleted.get("db_rows", {}).values())
+    result["removed"].extend(deleted["removed"])
+    result["hard_deleted"] = rows
+    result["cleaned"] = len(deleted["removed"]) + rows
+    if mode == "trash":
+        result["trashed_bytes"] = session["size"]
+    for _ in deleted["errors"]:
+        result["failed"].append({"rid": f"cursor:session:{session_id}", "error": "会话文件删除失败"})
+    return result
+
+
+def _collect_cloud(key: str, home: Path) -> dict:
+    out = residue.empty_collect()
+    # 与 scan 共用其唯一目标来源；跳过 scan 的模块级安装检测，避免读取真实 HOME。
+    for target in agents_cloud._targets(key, home):
+        path = target["path"]
+        if not _safe_path(path, home):
+            continue
+        size = c.dir_size(path)
+        if target["empty_only"] and size == 0:
+            continue
+        out["residues"].append(residue.make(
+            key, None, "local_cache", str(path), size, True,
+            {"kind": "cloud", "id": target["id"], "path": str(path)},
+            title=target["title"]))
+    return out
+
+
+def _collect(key: str, home: Path) -> dict:
+    try:
+        if key == "zcode":
+            return _collect_zcode(home)
+        if key == "workbuddy":
+            return _collect_workbuddy(home)
+        if key == "cursor":
+            return _collect_cursor(home)
+        return _collect_cloud(key, home)
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return residue.empty_collect(read_ok=False)
+
+
+def collect(key: str, home: Path = residue.HOME) -> dict:
+    if key not in KEYS:
+        raise ValueError(f"未知 Agent：{key}")
+    home = Path(home).absolute()
+    out = _collect(key, home)
+    _SCANS[key] = (home, {r["rid"]: r for r in out["residues"]})
+    return out
+
+
+def _clean_sqlite(path: Path, items: list[dict], key: str, home: Path, result: dict) -> None:
+    con = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=3)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        # 加写锁后再复核，防止 ZCode 在扫描之后恢复会话或更新孤儿行。
+        fresh = _collect(key, home)
+        if not fresh["read_ok"]:
+            raise ValueError("存活集合不可读")
+        allowed = {r["rid"] for r in fresh["residues"]}
+        cleaned, deleted = 0, 0
+        for item in items:
+            if item["rid"] not in allowed:
+                continue
+            t = item["target"]
+            table, column, value = t["table"], t["column"], t["value"]
+            if table == "conversations" and c.table_exists(con, "conversation_fts"):
+                # 只删能通过 conversations 映射到该孤儿的 FTS 行，不动内部 shadow 表。
+                deleted += con.execute(
+                    "DELETE FROM conversation_fts WHERE rowid IN "
+                    "(SELECT fts_rowid FROM conversations WHERE id=?) "
+                    "AND rowid NOT IN (SELECT fts_rowid FROM conversations "
+                    "WHERE id!=? AND fts_rowid IS NOT NULL)", (value, value)).rowcount
+            sql = f'DELETE FROM "{table}" WHERE "{column}"=?'
+            if table == "tasks":
+                sql += " AND deleted=0"
+            n = con.execute(sql, (value,)).rowcount
+            deleted += n
+            cleaned += int(n > 0)
+        con.commit()
+        result["cleaned"] += cleaned
+        result["hard_deleted"] += deleted
+    finally:
+        con.close()
+
+
+def _clean_json(path: Path, items: list[dict], result: dict) -> None:
+    text = path.read_text(encoding="utf-8")
+    obj = json.loads(text)
+    t = items[0]["target"]
+    sids = {r["session_id"] for r in items}
+    found = set()
+    if t["list_key"]:
+        entries = obj[t["list_key"]]
+        kept = []
+        count = 0
+        for entry in entries:
+            sid = entry.get(t["id_key"]) if isinstance(entry, dict) else None
+            if isinstance(sid, str) and sid in sids:
+                found.add(sid)
+                count += 1
+            else:
+                kept.append(entry)
+        obj[t["list_key"]] = kept
+    else:
+        found = set(obj) & sids
+        count = len(found)
+        for sid in found:
+            del obj[sid]
+    if count:
+        c.write_json_atomic(path, obj, text)
+        result["cleaned"] += len(found)
+        result["hard_deleted"] += count
+
+
+def _prune(key: str, home: Path, mode: str, result: dict) -> None:
+    # prune_roots 目前使用模块级 HOME；仅重定位返回的路径，不改共享模块全局状态。
+    roots = [home / p.relative_to(agent_delete.HOME)
+             for p in agent_delete.prune_roots().get(key, [])]
+    roots = [p for p in roots if _safe_path(p, home)]
+    removed = [Path(p) for p in result["removed"]]
+    keep = set()
+    for root in roots:
+        for current, dirs, _ in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(current) / d).is_symlink()]
+            path = Path(current)
+            # 仅收本次删除变空的祖先；存活、活跃、未知和 report_only 的空目录都保留。
+            if not any(path in p.parents for p in removed):
+                keep.add(str(path))
+    agent_delete.prune_empty_dirs(roots, mode, result["removed"],
+                                 keep_names={"memory"}, keep_paths=keep)
+
+
+def clean(key: str, residues: list[dict], mode: str = "trash") -> dict:
+    if key not in KEYS:
+        raise ValueError(f"未知 Agent：{key}")
+    if mode not in ("trash", "rm"):
+        raise ValueError("未知清理模式")
+    if key == "workbuddy":
+        agent_registry.require_closed(key)
+    if key == "cursor" and any(not r.get("report_only")
+                               and r.get("target", {}).get("kind") == "sqlite" for r in residues):
+        agent_registry.require_closed(key)
+    result = residue.make_result()
+    if key not in _SCANS:
+        if residues:
+            raise ValueError("请先扫描残留")
+        return result
+    home, scanned = _SCANS[key]
+    fresh = _collect(key, home)
+    if not fresh["read_ok"]:
+        raise ValueError("存活集合不可读，拒绝清理")
+    requested = {r["rid"] for r in residues if not r.get("report_only")
+                 and r.get("rid") in scanned}
+    todo = [r for r in fresh["residues"] if r["rid"] in requested and not r["report_only"]]
+    rest = residue.clean_path_residues(todo, mode, result)
+    groups = defaultdict(list)
+    for item in rest:
+        t = item["target"]
+        groups[(t["kind"], t["path"])].append(item)
+    for (kind, path), items in groups.items():
+        try:
+            if kind == "sqlite":
+                _clean_sqlite(Path(path), items, key, home, result)
+            elif kind == "json_index":
+                _clean_json(Path(path), items, result)
+            elif kind == "cloud":
+                outcome = agents_cloud.delete(key, [r["target"]["id"] for r in items], mode, home)
+                result["removed"].extend(outcome["removed"])
+                if outcome["errors"]:
+                    raise OSError("缓存清理失败")
+                result["cleaned"] += len(items)
+                if mode == "trash":
+                    result["trashed_bytes"] += sum(r["size"] for r in items)
+        except Exception as error:
+            result["failed"].extend({"rid": r["rid"], "error": error.__class__.__name__}
+                                    for r in items)
+    _prune(key, home, mode, result)
+    return result

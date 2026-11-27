@@ -171,6 +171,29 @@ class ScanTest(unittest.TestCase):
             self.assertEqual(session["extra"]["claude_kind"], "orphan_dir")
             self.assertNotIn("cwd", session["extra"])
 
+    def test_desktop_deleted_session_kind_uses_live_index_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sids = [f"{number:08d}-1111-4111-8111-111111111111" for number in range(4)]
+            for sid in sids:
+                self.write_jsonl(home / ".claude" / "projects" / "encoded" / f"{sid}.jsonl", [
+                    {"cwd": str(home / "work"), "type": "user", "message": {"content": "hello"}},
+                ])
+            index = (home / "Library" / "Application Support" / "Claude"
+                     / "claude-code-sessions" / "account" / "organization")
+            index.mkdir(parents=True)
+            (index / "local_desktop.json").write_text(json.dumps({
+                "cliSessionId": sids[0], "lastAssistantCliSessionId": sids[1], "isArchived": True,
+            }))
+            for sid in sids[:3]:
+                (index / f"deleted_{sid}").write_text("1795734000000")
+
+            sessions = self.scan_claude(home)["projects"][0]["sessions"]
+
+            self.assertEqual({s["id"]: s["extra"]["claude_kind"] for s in sessions}, {
+                sids[0]: "session", sids[1]: "session", sids[2]: "desktop_deleted", sids[3]: "session",
+            })
+
     def test_project_path_choice_uses_frequency_then_lexical_order(self) -> None:
         with mock.patch.object(scan, "_path_exists", return_value=False):
             self.assertEqual(
@@ -185,20 +208,20 @@ class ScanTest(unittest.TestCase):
     def test_json_out_is_private_and_atomic(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "scan.json"
-            with mock.patch.object(scan, "scan_codex", return_value={
-                "key": "codex", "installed": False, "session_count": 0,
-                "orphan_session_count": 0, "total_size": 0,
-            }), mock.patch.object(scan, "scan_antigravity", return_value={
-                "key": "antigravity", "installed": False, "session_count": 0,
-                "orphan_session_count": 0, "total_size": 0,
-            }), mock.patch.object(scan, "scan_claude", return_value={
+            # 只测输出，不触发新增 Agent 的默认扫描器或本机进程探测。
+            scanners = (("claude", lambda: {
                 "key": "claude", "installed": False, "session_count": 0,
                 "orphan_session_count": 0, "total_size": 0,
-            }), mock.patch.object(sys, "argv", ["scan.py", "--json-out", str(path)]):
+            }),)
+            with mock.patch.object(scan, "SCANNERS", scanners), \
+                    mock.patch.object(scan, "HOME", Path(tmp)), \
+                    mock.patch.object(scan.agent_registry, "host_info", return_value={
+                        "name": "test", "fit": "ok",
+                    }), mock.patch.object(sys, "argv", ["scan.py", "--json-out", str(path)]):
                 self.assertEqual(scan.main(), 0)
 
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(json.loads(path.read_text())["home"], str(scan.HOME))
+            self.assertEqual(json.loads(path.read_text())["home"], tmp)
             self.assertEqual(list(Path(tmp).glob(".scan.json.*")), [])
 
     def test_scan_codex_does_not_modify_config(self) -> None:

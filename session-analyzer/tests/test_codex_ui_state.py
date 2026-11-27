@@ -264,7 +264,7 @@ class PruneFileTest(unittest.TestCase):
         p = write_state(self.tmp, self.raw_state())
         result = codex_ui_state.prune_ui_state_file(p, {G1, G2})
         self.assertEqual(result["removed_total"], 13)
-        self.assertTrue(result["backup_created"])
+        self.assertFalse(result["backup_created"])
         after = p.read_bytes()
         # 逐字节期望：手写的「同一序列化规范下去掉 G1/G2 条目」的字节串，
         # 不经过被测代码（防循环验证）。key 顺序 = fixture 插入顺序的残留。
@@ -295,9 +295,14 @@ class PruneFileTest(unittest.TestCase):
         self.assertEqual(eps["client-thread-bindings-v1"], {"client-new-thread:" + N3: G2})
         self.assertEqual(obj["unrelated"], {"keep": [1, 2, 3]})
 
-    def test_backup_is_0600_single_copy_of_original(self, _m):
+    def test_default_writes_no_backup(self, _m):
         p = write_state(self.tmp, self.raw_state())
         codex_ui_state.prune_ui_state_file(p, {G1, G2})
+        self.assertEqual(list(self.tmp.glob("*.session-analyzer.bak*")), [])
+
+    def test_explicit_backup_is_0600_single_copy_of_original(self, _m):
+        p = write_state(self.tmp, self.raw_state())
+        codex_ui_state.prune_ui_state_file(p, {G1, G2}, backup=True)
         b = self.tmp / (".codex-global-state.json.session-analyzer.bak")
         self.assertTrue(b.exists())
         self.assertEqual(b.read_bytes(), self.raw_state())  # 备份 = 改前原文

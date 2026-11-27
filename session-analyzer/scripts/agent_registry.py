@@ -33,16 +33,20 @@ class App:
 class AgentSpec:
     key: str
     name: str
-    icon: str
     detect: tuple[Path, ...]              # 任一存在即视为已安装
     kind: str = "local"                   # local：本地可逐会话删除；cloud：会话在云端，只能清本地缓存
     hard_delete: bool = False             # 删除包含数据库行/索引硬改（不可逆）
     apps: tuple[App, ...] = ()            # 清理前必须退出的 App（运行中会回写数据）
     host_markers: tuple[str, ...] = ()    # 进程祖先链里出现这些路径片段 = 当前宿主是它
+    # 经 PATH 启动时命令行只有裸程序名（如 `claude --resume`），路径片段匹配不到，再按 argv[0] 名字认
+    host_commands: tuple[str, ...] = ()
     host_fit: str = "avoid"               # recommended | ok | avoid：在它里面运行本 skill 是否合适
     host_reason: str = ""
     memory: tuple[str, ...] = ()          # 永不触碰的记忆/身份文件（展示给用户，删除链路不进入这些路径）
     close_note: str = ""                  # 关闭策略说明（展示用）
+    icon_bundle_id: str = ""              # 取真实图标的 App（CFBundleIdentifier）；命令行端沿用同产品 App
+    icon_app: str = ""                    # 该 App 的默认安装路径；不存在时 app_icons 用 mdfind 按 bundle id 兜底
+    process_markers: tuple[str, ...] = ()  # 无 App 的命令行端：运行中进程命令行片段（pgrep -f），用于删除门禁
 
 
 CHATGPT = App("ChatGPT", "ChatGPT", "/ChatGPT.app/Contents/MacOS/", "ChatGPT.exe")
@@ -55,17 +59,20 @@ GROK = App("Grok Bot", "Grok Bot", "/Grok Bot.app/Contents/MacOS/", "Grok Bot.ex
 
 AGENTS: tuple[AgentSpec, ...] = (
     AgentSpec(
-        key="codex", name="Codex", icon="🟦", hard_delete=True,
+        key="codex", icon_bundle_id="com.openai.codex", icon_app="/Applications/ChatGPT.app",
+        name="Codex", hard_delete=True,
         detect=(HOME / ".codex",),
         apps=(CHATGPT, CODEX_LEGACY),
         host_markers=("/ChatGPT.app/", "/Codex.app/", "/codex-cli/"),
+        host_commands=("codex",),
         host_fit="avoid",
         host_reason="清理 Codex 必须先退出 ChatGPT，会连同当前对话一起退出",
         memory=("~/.codex/AGENTS.md", "~/.codex/memories/", "~/.codex/config.toml"),
         close_note="ChatGPT 运行时会回写侧栏状态文件，删除前必须退出",
     ),
     AgentSpec(
-        key="antigravity", name="Antigravity", icon="🛰️", hard_delete=False,
+        key="antigravity", icon_bundle_id="com.google.antigravity", icon_app="/Applications/Antigravity.app",
+        name="Antigravity", hard_delete=False,
         detect=(HOME / ".gemini" / "antigravity",),
         apps=(ANTIGRAVITY,),
         host_markers=("/Antigravity.app/",),
@@ -75,24 +82,41 @@ AGENTS: tuple[AgentSpec, ...] = (
         close_note="运行时会用内存里的侧栏列表覆盖索引，删除前必须退出",
     ),
     AgentSpec(
-        key="claude", name="Claude Code", icon="🟧",
+        key="antigravity_cli", icon_bundle_id="com.google.antigravity", icon_app="/Applications/Antigravity.app",
+        name="Antigravity CLI", hard_delete=True,
+        detect=(HOME / ".gemini" / "antigravity-cli",),
+        process_markers=("/.local/bin/agy", "antigravity-cli"),
+        host_markers=("/.local/bin/agy",),
+        host_commands=("agy",),
+        host_fit="ok",
+        host_reason="命令行没有自带删除，可在本报告里删除；agy 正在运行时拒绝删除",
+        memory=("~/.gemini/GEMINI.md",),
+        close_note="不需要关闭 App；删除前请退出所有 agy 进程",
+    ),
+    AgentSpec(
+        key="claude", icon_bundle_id="com.anthropic.claudefordesktop", icon_app="/Applications/Claude.app",
+        name="Claude Code",
         detect=(HOME / ".claude",),
         host_markers=("/Claude.app/", "/.local/bin/claude", "/.local/share/claude/", "/claude-code/"),
+        host_commands=("claude",),
         host_fit="ok",
         host_reason="会话是独立 jsonl 文件，不用退出；当前会话本身会被保护",
         memory=("~/.claude/CLAUDE.md", "~/.claude/projects/*/memory/", "~/.claude/skills/"),
         close_note="不需要关闭",
     ),
     AgentSpec(
-        key="zcode", name="ZCode", icon="🟩", hard_delete=True,
+        key="zcode", icon_bundle_id="dev.zcode.app", icon_app="/Applications/ZCode.app",
+        name="ZCode", hard_delete=True,
         detect=(HOME / ".zcode",),
         host_markers=("/ZCode.app/", "zcode-cli", "/.local/bin/zcode"),
+        host_commands=("zcode",),
         host_fit="recommended",
         host_reason="不用退出任何 App，10 分钟内活跃的会话（含当前会话）会自动拒绝删除",
         close_note="不需要关闭（最近 10 分钟内活跃的会话拒绝删除）",
     ),
     AgentSpec(
-        key="workbuddy", name="WorkBuddy", icon="🐧", hard_delete=True,
+        key="workbuddy", icon_bundle_id="com.tencent.workbuddy.mac", icon_app="/Applications/WorkBuddy.app",
+        name="WorkBuddy", hard_delete=True,
         detect=(HOME / ".workbuddy",),
         apps=(WORKBUDDY,),
         host_markers=("/WorkBuddy.app/",),
@@ -104,26 +128,20 @@ AGENTS: tuple[AgentSpec, ...] = (
         close_note="运行时会回写 workbuddy.db 和侧栏快照，删除前必须退出",
     ),
     AgentSpec(
-        key="cursor", name="Cursor", icon="⬛", hard_delete=True,
+        key="cursor", icon_bundle_id="com.todesktop.230313mzl4w4u92", icon_app="/Applications/Cursor.app",
+        name="Cursor", hard_delete=True,
         detect=(HOME / ".cursor", APP_SUPPORT / "Cursor" / "User" / "globalStorage" / "state.vscdb"),
         apps=(CURSOR,),
         host_markers=("/Cursor.app/", "cursor-agent", "/.local/bin/agent"),
+        host_commands=("cursor-agent",),
         host_fit="avoid",
         host_reason="清理 IDE 会话必须先退出 Cursor；在 cursor-agent CLI 里运行时 IDE 会话可删、CLI 会话 10 分钟内活跃的会拒绝",
         memory=("~/.cursor/rules/", "~/.cursor/skills-cursor/", "~/.cursor/mcp.json"),
         close_note="IDE 运行时缓存会话并回写 state.vscdb，删除 IDE 会话前必须退出；CLI 会话不需要",
     ),
     AgentSpec(
-        key="gemini", name="Gemini CLI", icon="✨",
-        detect=(HOME / ".gemini" / "tmp",),
-        host_markers=("/gemini-cli/", "/bin/gemini"),
-        host_fit="ok",
-        host_reason="会话是独立 json 文件，不用退出",
-        memory=("~/.gemini/GEMINI.md", "~/.gemini/settings.json"),
-        close_note="不需要关闭",
-    ),
-    AgentSpec(
-        key="doubao", name="豆包", icon="🫘", kind="cloud",
+        key="doubao", icon_bundle_id="com.bot.pc.doubao", icon_app="/Applications/Doubao.app",
+        name="豆包", kind="cloud",
         detect=(HOME / ".doubao", APP_SUPPORT / "Doubao"),
         apps=(DOUBAO,),
         host_markers=("/Doubao.app/",),
@@ -132,7 +150,8 @@ AGENTS: tuple[AgentSpec, ...] = (
         close_note="会话在云端；清理本地缓存前必须退出",
     ),
     AgentSpec(
-        key="grok", name="Grok Bot", icon="🤖", kind="cloud",
+        key="grok", icon_bundle_id="com.anysphere.sand", icon_app="/Applications/Grok Bot.app",
+        name="Grok Bot", kind="cloud",
         detect=(HOME / ".grokbot", APP_SUPPORT / "Grok Bot"),
         apps=(GROK,),
         host_markers=("/Grok Bot.app/",),
@@ -186,12 +205,22 @@ def ancestor_commands(pid: int | None = None) -> list[str]:
     return chain
 
 
+_SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
+
+
 def detect_host(chain: list[str] | None = None) -> str | None:
     """从进程祖先链判断当前 skill 跑在哪个 Agent 里。离自己最近的命中优先。"""
     chain = ancestor_commands() if chain is None else chain
     for cmd in chain:
+        parts = cmd.split(None, 1)
+        argv0 = os.path.basename(parts[0]) if parts else ""
+        # shell 不会是宿主，它的 -c 参数里是任意命令文本（可能恰好提到别的 Agent），整行跳过
+        if argv0.lstrip("-") in _SHELLS:
+            continue
+        # 只看程序部分：参数从第一个 " -" 开始，里面的文字不算（App 路径可能带空格，不能按空格切）
+        head = cmd.split(" -", 1)[0]
         for spec in AGENTS:
-            if any(m in cmd for m in spec.host_markers):
+            if any(m in head for m in spec.host_markers) or argv0 in spec.host_commands:
                 return spec.key
     return None
 
@@ -225,6 +254,19 @@ def app_running(app: App, table: dict | None = None) -> bool | None:
     return any(app.bundle_marker in cmd for _pp, cmd in table.values())
 
 
+def cli_processes_running(key: str, table: dict | None = None) -> bool | None:
+    """无 App 的命令行端（如 agy）是否有进程在跑；查不到进程表返回 None（门禁应保守拒绝）。"""
+    spec = BY_KEY[key]
+    if not spec.process_markers:
+        return False
+    table = _ps_table() if table is None else table
+    if table is None:
+        return None
+    me = os.getpid()
+    return any(any(m in cmd for m in spec.process_markers)
+               for pid, (_pp, cmd) in table.items() if pid != me)
+
+
 def running_apps(key: str) -> list[str] | None:
     """该 Agent 需要退出却仍在运行的 App 展示名；进程表不可用返回 None。"""
     spec = BY_KEY[key]
@@ -256,7 +298,8 @@ def meta_for(key: str) -> dict:
     """注入到扫描 JSON 每个 agent 的元数据（报告渲染用）。"""
     s = BY_KEY[key]
     return {
-        "icon": s.icon,
+        "icon_bundle_id": s.icon_bundle_id,
+        "icon_app": s.icon_app,
         "kind": s.kind,
         "hard_delete": s.hard_delete,
         "must_close": [a.display for a in s.apps],

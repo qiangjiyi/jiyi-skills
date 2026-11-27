@@ -84,13 +84,10 @@ class CleanupClaudeConfigTest(unittest.TestCase):
             result = cleanup_config.cleanup(snapshot, home)
 
             self.assertEqual(result.removed, 2)
-            self.assertTrue(result.backup_created)
             config = json.loads(config_path.read_text())
             self.assertEqual(config["projects"], {str(live): {"allowedTools": ["Read"]}})
             self.assertEqual(config["oauthAccount"], {"token": "oauth-secret"})
-            backup = home / ".claude.json.session-analyzer.bak"
-            self.assertEqual(backup.read_bytes(), original)
-            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertEqual(list(home.glob(".claude.json.session-analyzer.bak*")), [])
 
     def test_multi_cwd_keeps_every_live_project_independent_of_project_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,6 +193,83 @@ class CleanupClaudeConfigTest(unittest.TestCase):
             self.assertEqual(config_path.read_bytes(), original)
             self.assertFalse(cleanup_config.marker_path(snapshot).exists())
 
+    def test_desktop_deleted_projects_are_removed_using_real_scan_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            live = str(home / "live")
+            deleted = str(home / "deleted")
+            live_sid = "11111111-1111-4111-8111-111111111111"
+            deleted_sid = "22222222-2222-4222-8222-222222222222"
+            for project, sid, cwd in (("live", live_sid, live), ("deleted", deleted_sid, deleted)):
+                pdir = home / ".claude" / "projects" / project
+                pdir.mkdir(parents=True)
+                (pdir / f"{sid}.jsonl").write_text(json.dumps({"cwd": cwd}) + "\n")
+            index = (home / "Library" / "Application Support" / "Claude"
+                     / "claude-code-sessions" / "account" / "organization")
+            index.mkdir(parents=True)
+            marker = index / f"deleted_{deleted_sid}"
+            marker.write_text("1795734000000")
+            with mock.patch.object(cleanup_config.scan_module, "HOME", home):
+                agent = cleanup_config.scan_module.scan_claude()
+            snapshot = home / "snapshot.json"
+            snapshot.write_text(json.dumps({"home": str(home), "agents": [agent]}))
+            snapshot.chmod(0o600)
+            config_path, original = self.write_config(home, {
+                "projects": {live: {"keep": True}, deleted: {"remove": True}}, "theme": "dark",
+            })
+
+            result = cleanup_config.cleanup(snapshot, home)
+
+            self.assertEqual(result.removed, 1)
+            self.assertEqual(result.live_cwds, 1)
+            self.assertEqual(json.loads(config_path.read_text()), {
+                "projects": {live: {"keep": True}}, "theme": "dark",
+            })
+            self.assertFalse((home / ".claude.json.session-analyzer.bak").exists())
+            self.assertTrue(cleanup_config.verify_cleanup_marker(snapshot, home))
+            self.assertTrue(marker.exists())
+            self.assertTrue((home / ".claude" / "projects" / "deleted" / f"{deleted_sid}.jsonl").exists())
+
+    def test_desktop_index_failure_and_new_deletion_fail_closed(self) -> None:
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                live = str(home / "live")
+                snapshot = self.write_snapshot(home, [self.live_session(live)])
+                config_path, original = self.write_config(home, {"projects": {live: {}, "/stale": {}}})
+                index = (home / "Library" / "Application Support" / "Claude"
+                         / "claude-code-sessions" / "account" / "organization")
+                index.mkdir(parents=True)
+                filename = "local_desktop.json" if corrupt else "deleted_00000000-0000-0000-0000-000000000000"
+                (index / filename).write_text("{broken" if corrupt else "1795734000000")
+                with self.assertRaisesRegex(cleanup_config.CleanupError, "session_state_changed"):
+                    cleanup_config.cleanup(snapshot, home)
+                self.assertEqual(config_path.read_bytes(), original)
+
+    def test_desktop_restore_before_commit_preserves_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            snapshot = self.write_snapshot(home, [])
+            sid = "22222222-2222-4222-8222-222222222222"
+            pdir = home / ".claude" / "projects" / "encoded"
+            (pdir / f"{sid}.jsonl").write_text(json.dumps({"cwd": str(home / "work")}) + "\n")
+            index = (home / "Library" / "Application Support" / "Claude"
+                     / "claude-code-sessions" / "account" / "organization")
+            index.mkdir(parents=True)
+            (index / f"deleted_{sid}").write_text("1795734000000")
+            config_path, original = self.write_config(home, {"projects": {str(home / "work"): {}}})
+            real_write = cleanup_config._write_temp
+
+            def restore_during_write(*args, **kwargs):
+                (index / "local_restored.json").write_text(json.dumps({"cliSessionId": sid}))
+                return real_write(*args, **kwargs)
+
+            with mock.patch.object(cleanup_config, "_write_temp", side_effect=restore_during_write):
+                with self.assertRaisesRegex(cleanup_config.CleanupError, "session_state_changed"):
+                    cleanup_config.cleanup(snapshot, home)
+            self.assertEqual(config_path.read_bytes(), original)
+            self.assertFalse((home / ".claude.json.session-analyzer.bak").exists())
+
     def test_final_session_change_preserves_existing_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -277,8 +351,8 @@ class CleanupClaudeConfigTest(unittest.TestCase):
                 self.assertEqual(config_path.read_bytes(), original)
                 self.assertFalse(cleanup_config.marker_path(snapshot).exists())
 
-    def test_backup_and_write_failures_leave_config_unchanged(self) -> None:
-        for failure_call, expected in ((1, "backup_error"), (2, "write_error")):
+    def test_write_failure_leaves_config_unchanged(self) -> None:
+        for failure_call, expected in ((1, "write_error"),):
             with self.subTest(failure_call=failure_call), tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
                 snapshot = self.write_snapshot(home, [])
@@ -317,28 +391,6 @@ class CleanupClaudeConfigTest(unittest.TestCase):
             leftovers = [p for p in home.iterdir() if p.name.startswith("..claude.json.")]
             self.assertEqual(leftovers, [])
 
-    def test_backup_install_failure_rolls_back_config_and_preserves_backup(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            snapshot = self.write_snapshot(home, [])
-            config_path, original = self.write_config(home, {"projects": {"/stale": {}}})
-            backup = home / ".claude.json.session-analyzer.bak"
-            previous_backup = b"previous-backup"
-            backup.write_bytes(previous_backup)
-            real_replace = os.replace
-
-            def fail_backup_replace(src, dst):
-                if Path(dst) == backup:
-                    raise OSError("do-not-print")
-                return real_replace(src, dst)
-
-            with mock.patch.object(cleanup_config.os, "replace", side_effect=fail_backup_replace):
-                with self.assertRaisesRegex(cleanup_config.CleanupError, "backup_error"):
-                    cleanup_config.cleanup(snapshot, home)
-            self.assertEqual(config_path.read_bytes(), original)
-            self.assertEqual(backup.read_bytes(), previous_backup)
-            self.assertFalse(cleanup_config.marker_path(snapshot).exists())
-
     def test_no_change_branch_detects_config_change_before_marker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -353,21 +405,14 @@ class CleanupClaudeConfigTest(unittest.TestCase):
             self.assertEqual(config_path.read_bytes(), original)
             self.assertFalse(cleanup_config.marker_path(snapshot).exists())
 
-    def test_backup_is_bounded_to_one_file(self) -> None:
+    def test_never_writes_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             snapshot = self.write_snapshot(home, [])
-            config_path, first = self.write_config(home, {"projects": {"/one": {}}})
-            cleanup_config.cleanup(snapshot, home)
-            backup = home / ".claude.json.session-analyzer.bak"
-            self.assertEqual(backup.read_bytes(), first)
-
-            second = b'{"projects": {"/two": {}}}\n'
-            config_path.write_bytes(second)
-            cleanup_config.cleanup(snapshot, home)
-            backups = list(home.glob(".claude.json.session-analyzer.bak*"))
-            self.assertEqual(backups, [backup])
-            self.assertEqual(backup.read_bytes(), second)
+            config_path, _ = self.write_config(home, {"projects": {"/one": {}}})
+            self.assertEqual(cleanup_config.cleanup(snapshot, home).removed, 1)
+            self.assertEqual(json.loads(config_path.read_text()), {"projects": {}})
+            self.assertEqual(list(home.glob(".claude.json*bak*")), [])
 
     def test_main_output_does_not_reveal_paths_or_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,292 +1,107 @@
 ---
 name: session-analyzer
 description: >
-  AI Agent 会话分析助手。自动探测本机装了哪些 AI Agent（Codex、Antigravity、Claude Code、
-  ZCode、WorkBuddy、Cursor、Gemini CLI、豆包、Grok Bot），只读扫描它们累积的会话/对话/任务数据，按「Agent → 项目 → 会话」三级层级统计各层占用空间
-  与会话数量，标记工作目录已删除的孤儿会话，生成排版精美的交互式 HTML 报告，并可起
-  本地服务在网页上按会话/按项目一键删除（会话日志、数据库行、索引、产物与临时目录一并清，
-  记忆文件永远保留；默认移废纸篓、可逆）。扫描全程只读。推荐在 ZCode 里运行。
-  务必在以下场景使用：用户说"会话太多""对话记录太多""Codex/Antigravity/Claude/
-  ZCode 会话占空间""AI Agent 历史""项目删了会话还在""孤儿会话""session cleanup"
-  "Codex 侧栏还有旧标题""no rollout found""幽灵条目""侧栏残留"、"WorkBuddy/Cursor/豆包
-  会话太多""清理各个 Agent 的会话"、
-  想看哪个 Agent 的会话最占地方，或想批量盘点某个项目的会话情况时。
-  注意：本 skill 针对 AI Agent 的会话数据，不是整机磁盘分析（那是
-  storage-analyzer，二者互补）。
+  AI Agent 会话残留检测与清理助手。用户在各 AI Agent 自己的界面里删掉会话后，自带删除往往删不
+  干净（Claude 桌面版只隐藏不删记录、Codex 侧栏状态库留引用、Antigravity CLI 根本没有删除命令）。
+  本 skill 自动探测本机装了哪些 Agent（Claude Code、Codex、Antigravity、Antigravity CLI、ZCode、
+  WorkBuddy、Cursor、豆包、Grok Bot），只读扫描出「会话已删、数据还在」的残留（数据库行、日志、
+  侧栏状态、卫星文件、输出目录、遗留文件、本地缓存），生成带真实 App 图标的网页报告，按 Agent
+  一键清理（文件进废纸篓，数据库行直接硬删不留备份；记忆文件永远保留）。Claude Code 命令行和
+  Antigravity CLI 这两类自带删不了的会话，可以在报告里单独删除。
+  务必在以下场景使用：用户说"会话删了还有残留""删得不彻底""清理 AI 会话残留""Claude 删了的会话
+  还占空间""Codex 侧栏还有旧标题""no rollout found""幽灵条目""agy 会话怎么删""会话太多"
+  "清理各个 Agent 的会话""session cleanup"时。
+  注意：本 skill 不在网页上删除普通会话——删会话请回到各 Agent 自己的界面；也不是整机磁盘分析
+  （那是 storage-analyzer）。
 ---
 
 # Session Analyzer
 
-自动探测本机已安装的 AI Agent（见下方「支持的 Agent 与宿主建议」），对它们的会话数据做一次只读分析，
-依据扫描快照同步清理 `~/.claude.json` 中没有真实 session 的项目配置，再生成交互式 HTML 报告并可在网页上一键删除。**确定性管线：只读扫描 → Claude 配置清理 → 固定决策 → 固定执行**
-（关 app / 兜底清理 / 报告形态都按写死的默认值跑，不再用 AskUserQuestion 询问；仅当用户主动要求偏离时才调整对应项）。
+**定位（v2）**：用户在各 Agent 自己的界面里删会话；本 skill 负责把自带删除没删干净的**残留**找出来，
+集中到一个网页上一键清理。
 
-与 storage-analyzer 同构：**一个模板 + 两个入口**。模板 `report_template.html` 看注入的
-`__DELETE_CONFIG__` 决定渲染成只读还是带删除按钮——`build_report.py` 注入 `null`（静态、
-`file://` 双击、无删除），`server.py` 注入真实 `{token, endpoint, enabled}`（起本地服务、
-有删除按钮）。
+- **存活集合**：每个 Agent「这个会话还在」的权威记录（如 Codex 的 `threads` 表、Claude 的会话 jsonl
+  扣掉桌面版删除标记）。
+- **残留**：以会话 id 为键、但该 id 已不在存活集合里的数据。
 
-## 支持的 Agent 与宿主建议
+需求、原型、技术方案、接口契约在 `docs/`（本地文档，不进 git）。
 
-Agent 清单、关闭策略、记忆保护名单、宿主判定全部收在 `scripts/agent_registry.py`（唯一事实来源）。
-`scan.py` 运行时按 `detect` 路径自动探测，未装的跳过并在报告底部列出；报告顶部显示**本次运行宿主**
-（进程祖先链判定）是否合适。
+## 支持的 Agent
 
-| Agent | 会话数据 | 清理前必须退出 | 在它里面运行本 skill |
-|---|---|---|---|
-| ZCode | `~/.zcode` SQLite | 否（10 分钟内活跃会话拒删） | ✅ **推荐** |
-| Claude Code | `~/.claude/projects/*.jsonl` | 否 | 可以 |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | 否 | 可以 |
-| Codex | `~/.codex` SQLite + rollout + 侧栏状态 | **ChatGPT** | ❌ 关 ChatGPT 会连带退出 |
-| Antigravity | `~/.gemini/antigravity` | **Antigravity** | ❌ |
-| WorkBuddy | `~/.workbuddy` jsonl + `workbuddy.db` + 侧栏快照 | **WorkBuddy** | ❌ |
-| Cursor | IDE `state.vscdb` / CLI `~/.cursor/chats` | **Cursor**（仅 IDE 会话） | ❌（cursor-agent CLI 里可删 IDE 会话） |
-| 豆包 ☁️ | 云端；本地只有加密缓存 | **豆包** | ❌ |
-| Grok Bot ☁️ | 云端；本地只有缓存 | **Grok Bot** | ❌ |
+注册表 `scripts/agent_registry.py` 是唯一事实来源；每个 Agent 一个残留 collector（`scripts/residue.py`
+的 `COLLECTORS`）。
 
-- **宿主永不被关闭**：`close_agents.py` 发现某个要关的 App 就是宿主时跳过它，该 Agent 本次的删除会被
-  门禁拒绝——这时直接建议用户换到 ZCode 里重跑。
-- **云端型（☁️）**：会话存在云端、本地消息库加密，列不出会话；报告只列「会话生成的本地工作目录 /
-  日志 / 临时缓存」可清理，并提示云端会话要在各自 App 内删除。
-- **记忆永远保留**：每个 Agent 的记忆/身份文件（`agent_registry` 的 `memory` 字段，报告里 🛡 行展示）
-  不在任何删除链路里；WorkBuddy 临时工作目录里非空的 `.workbuddy/memory/` 也会保留。
-- **新增 Agent**：在 `agent_registry.AGENTS` 加一条 spec，写 `agents_<key>.py`（`scan()` / `delete()`），
-  在 `scan.py` 的 `SCANNERS` 与 `server.py` 的 `dispatch` 各加一行，再补测试。
+| Agent | 存活集合 | 主要残留 | 清理前必须退出 | 网页单会话删除 |
+|---|---|---|---|---|
+| Claude Code | `~/.claude/projects/*/<sid>.jsonl`，扣掉桌面版 `deleted_<id>` 标记 | 桌面版已删会话的 jsonl / 卫星目录 / session-env、父会话已没的已归档 btw 旁支（连同桌面索引）、孤儿卫星、陈旧 `sessions/<pid>.json` | 否 | ✅ 命令行会话（无桌面索引的）、父会话还在的已归档 btw 旁支（10 分钟内活跃的不删） |
+| Codex | `state_5.sqlite` 的 `threads` | `.codex-global-state.sqlite` 白名单引用、各库孤儿行、`logs_2` 日志、shell 快照、visualizations、writer lock、旧版遗留文件 | **ChatGPT** | ✅ `codex exec` 命令行任务（App 侧栏看不到，10 分钟内活跃的不删） |
+| Antigravity | 侧栏索引 proto + `conversation_summaries.db`（并上 CLI 存活集合），扣掉父会话已删的子 Agent | 孤儿会话文件、`app_storage.json` 布局键、父会话已删的子 Agent（proto 条目 + 库行） | **Antigravity** | ❌ |
+| Antigravity CLI | `~/.gemini/antigravity-cli/conversation_summaries.db`（并上 App 存活集合） | 孤儿会话文件、30 天前的日志 | 否（`agy` 进程运行中拒删） | ✅ 全部会话 |
+| ZCode | `cli/db/db.sqlite` 的 `session` | 孤儿卫星目录 / rollout / 任务索引行 / 消息行 | 否（10 分钟内活跃的不清） | ❌ |
+| WorkBuddy | `workbuddy.db.sessions` ∪ 会话 jsonl | 卫星孤儿、索引孤儿条目、无主临时工作目录 | **WorkBuddy** | ❌ |
+| Cursor | `state.vscdb` 的 `composerHeaders` ∪ CLI chats | `cursorDiskKV` 白名单前缀孤儿键、搜索索引行、agent-transcripts | **Cursor**（仅 IDE 库） | ✅ 全部会话：界面会话和已归档会话（Cursor 界面只能归档、删不掉；需先退出 Cursor，数据库行硬删，子 Agent 随父会话删）+ `cursor-agent` 命令行会话；10 分钟内活跃的不删 |
+| 豆包 / Grok Bot ☁️ | 无（会话在云端） | 本地工作目录 / 日志 / 缓存 | **对应 App** | ❌ |
+
+- **存活数拆分**：collector 返回 `live_breakdown`，页面显示如「存活 10 个（App 2 · 命令行任务 8）」。Codex 按
+  App / 终端 / 命令行任务 / 其他 / 已归档；Claude 按桌面 / btw 旁支 / 命令行 / 已归档；Antigravity 按主会话 / 子 Agent；Cursor 按 IDE / 子 Agent / 已归档 / 命令行（`cursor-agent`），空白窗口的草稿占位 `empty-state-draft` 不计数。
+- **宿主识别**：沿进程祖先链找，命令行带 App 路径片段（`host_markers`）或 argv[0] 是裸程序名（`host_commands`，如经 PATH 启动的 `claude --resume`）都算命中，离自己最近的优先。
+- **宿主永不被关闭**：在 ChatGPT / Antigravity / WorkBuddy 等 App 里运行时，那个 Agent 的清理会被拒绝，
+  建议换到 ZCode 或 Claude Code 里运行。
+- **记忆永远保留**：每个 Agent 的记忆 / 身份文件（报告里 🛡 行）不在任何清理链路里。
+- **Agent 图标是真实 logo**：运行时从本机已安装的 App 提取（`scripts/app_icons.py`，缓存在
+  `~/.cache/session-analyzer/icons/`），没装对应 App 时显示名称首字，不用 emoji。
 
 ## 铁律
 
-- **扫描只读，配置清理独立。** `scan.py` 只做 `os.scandir`/`stat`/只读 SQLite SELECT/读 jsonl，
-  绝不修改任何 Agent 数据源；`--json-out` 仅写调用方指定的扫描产物。扫描之后由独立的
-  `cleanup_claude_config.py` 只过滤 `~/.claude.json` 顶层 `projects`，不属于
-  `precleanup.py` 或 `agent_delete.prune_roots()`。会话删除仍只发生在 `server.py`（经
-  `agent_delete.py`），且只删扫描里出现过的会话/项目。
-- **Claude 配置清理 fail closed。** 只以真实 Claude session 的 `extra.cwd` 并集判活；
-  `extra.claude_kind == "orphan_dir"` 不算 session，目录仍存在也不保留配置。扫描快照以 `0600`
-  原子写入，清理前和提交前都复核实时 `(project_id, session_id, cwd)` 分布与快照完全一致。配置清理
-  仅保留最近一次修改前的固定整文件备份，权限 `0600`；检测到 session 分布变化、快照/配置结构
-  异常、并发变化、备份或原子替换失败时立即停止。静态报告和本地服务还会校验同时绑定扫描摘要、
-  当前 HOME 和清理后配置摘要的 `0600` 成功标记；清理未成功、配置又发生变化或快照/标记来自其他
-  HOME 时都无法启动。日志和摘要只报状态/数量，不输出项目键、OAuth、account、MCP 等配置内容。
-- **清理范围收死。** 空目录/孤儿清理只在各 Agent 自己的数据子树内自底向上进行
-  （`agent_delete.prune_roots()` 列出的根），绝不删根本身、绝不越界——空目录有时是程序占位。
-  判空时忽略 `.DS_Store`/`Thumbs.db`，否则只剩系统垃圾文件的目录会"扫了还删不干净"。
-- **删除安全模型（server.py）。** 绑 127.0.0.1 + 随机端口 + 随机 token；每个 POST 校验
-  token + Host（挡 DNS-rebinding）；只接受扫描里存在的 `(agent, scope, project_id, session_id)`，
-  客户端无法指定任意路径/id；每个处理器只碰该 Agent 自己的数据目录。
-- **新增 Agent 的运行门禁。** WorkBuddy / Cursor IDE / 豆包 / Grok Bot 的删除处理器开头都调
-  `agent_registry.require_closed()`：App 仍在运行或读不到进程表一律拒绝（运行中会把数据写回）。
-  Cursor CLI 会话与 ZCode 一样，10 分钟内有更新即拒删。删除 id 只接受 UUID / 扫描时生成的固定
-  id，路径由服务端重算，客户端无法指定路径。
-- **默认移废纸篓（可逆）。** 文件级删除走废纸篓；但 **Codex、ZCode、WorkBuddy、Cursor 的 DB 行 /
-  索引行天生硬删**（数据库行没法进废纸篓），Antigravity 侧栏索引 `agyhub_summaries_proto.pb`
-  同样就地硬改——这些不可逆，UI 已用红色警示并二次确认。
-- **Codex 侧栏状态文件（`.codex-global-state.json`）剪除纪律。** 它被运行中的 ChatGPT
-  （内嵌 Codex）随时重写，因此**改它要求 App 已完全退出**：执行前 `pgrep` 校验 ChatGPT /
-  遗留 Codex App 主进程，检测不到进程列表时保守拒绝；`codex` CLI 引擎进程不写此 Electron
-  文件，不参与门禁。剪除只碰确证的 thread-id 命名空间，**两代布局并收**（App 改版会迁移
-  布局，只认旧清单会「扫出 0 幽灵、no-op」而残渣原样留着）：2026-08 旧布局
-  （`projectless-thread-ids` / `pinned-thread-ids` / `thread-titles.titles` /
-  `thread-titles.order` / `thread-workspace-root-hints`）＋ 2026-09 新布局
-  （`thread-writable-roots` / `thread-projectless-output-directories` /
-  `thread-project-assignments` ＋ `electron-persisted-atom-state` 下的
-  `thread-descriptions-v1` / `heartbeat-thread-permissions-by-id` /
-  `thread-reference-capability:<tid>` 前缀 key）。`thread-project-assignments` 的 value
-  含 projectId 等 uuid，只按 key 精确匹配剪条目、value 不解析；确证排除的结构
-  （`prompt-history` 用户提示词缓存、`chatgpt-sidebar-state-v1` 的 host uuid、
-  `client-thread-bindings-v1` 的 client uuid、名字不含 thread 的 atom-state 子 key）
-  一个字节不碰，**严禁**「凡不在 threads 表的 uuid 一律删」式宽匹配——误伤会损坏应用
-  状态。改前整文件备份到固定单份
-  `~/.codex/.codex-global-state.json.session-analyzer.bak`（`0600`，每次覆盖）；同目录临时
-  文件 + `os.replace` 原子替换；写前重读，mtime/内容有变化即中止；文件非 Electron 规范
-  紧凑格式（round-trip 不恒等）一律拒绝，保证「只删该删的条目、其余逐字节保留」。幂等：
-  无命中即 no-op，不写文件、不产生备份；key 缺失/结构变体逐 key 跳过。
-- **路径、命令、thread id 原文展示，不翻译。** 不读取、不展示任何密钥/凭据内容。
+- **扫描只读。** `scan.py` 与各 collector 的 `collect()` 只读文件 / 只读 SQLite（`mode=ro`），绝不修改
+  Agent 数据。唯一的写是 `--json-out` 指定的快照（`0600` 原子写）。
+- **服务端实时重算。** 点「清理」时，`server.py` 对该 Agent 重新 `collect()`，只清这一次算出来的残留；
+  不信任页面或快照里的任何 id / 路径，客户端也传不了。
+- **存活集合异常即停（`guard.py`）。** 读不到存活记录、存活数归零、或比上次骤降（降幅超过 50% 且超过
+  10 个）时，该 Agent 不允许清理，页面提示原因；用户确认「是我删的」后才更新基线
+  （`~/.cache/session-analyzer/live_counts.json`）。防止 App 升级导致会话「看起来消失」时被误删。
+- **只清白名单。** 每个 collector 只处理确证的结构；结构未确证的（如 Antigravity 事件文件）
+  标为「仅报告」，不清理；不认识的一律不碰。App 自己写的删除标记
+  （Claude `deleted_<id>`、Codex `codex-writing-block-deleted-thread-v1:<id>`）永远保留。
+- **硬删不备份。** 文件 / 目录进废纸篓；数据库行、索引条目、JSON / SQLite 内的键直接硬删，不写
+  `.session-analyzer.bak`（吉义 2026-11-27 决定），页面红色标出「不可恢复」并二次确认。
+- **运行门禁。** 需要退出的 App 仍在运行或读不到进程表时一律拒绝；「关闭并清理」只关该 Agent 的 App，
+  Cursor 不强杀。
+- **Claude 配置清理 fail closed。** `cleanup_claude_config.py` 只以真实 Claude 会话（不含桌面版已删、
+  `orphan_dir`）的 cwd 判活，过滤 `~/.claude.json` 顶层 `projects`；快照与实时会话分布不一致、结构异常、
+  并发变化时立即停止。报告入口校验它的 `0600` 成功标记。
+- **路径、命令、id 原文展示。** 不读取、不展示密钥 / 凭据 / 提示词内容；错误只报通用类别。
 
 ## 执行流程
 
-**确定性管线，四段式：只读扫描 → Claude 配置清理 → 固定决策 → 固定执行。** 全程无
-act-vs-ask 分支：开场永远先只读扫描，随后必须清理 `~/.claude.json` 的陈旧项目配置；两步均
-不问、不可选。配置清理成功且扫到会话/孤儿时，按**写死的默认决策**直接往下跑，**不再用
-AskUserQuestion 询问**。默认决策恒为：① 关闭 ChatGPT（含 Codex）/ Antigravity，② 开场兜底
-清理，③ 生成可删除交互报告——三项全做。**禁止**把关 app、兜底清理、报告形态当成可选项
-临场询问或边走边拍——那正是流程每次跑都漂移的根源。**唯一的偏离来源**：用户在对话里主动
-提出（如「别关 app」「只要只读静态报告」「都不要，只看摘要」）时，才按用户所说调整对应项；
-用户没说就一律走默认、不主动反问。Claude 配置清理属于固定的扫描后维护步骤，不因报告形态改变
-而跳过。
+固定三步，不用 AskUserQuestion 询问；用户主动要求偏离（如「只要只读报告」）时才调整。
 
-### Step 1 始终先做：只读扫描（不问、不可选）
+> 命令都用 `bash scripts/run.sh <脚本>`：agent 的 cwd 是用户项目目录，`run.sh` 自定位 skill 根。
+
+### Step 1 只读扫描
 
 ```bash
 bash scripts/run.sh scan.py --json-out /tmp/session_scan.json
 ```
 
-> **推荐用 `--json-out` 写文件**（而不是 `>` 重定向）：快照通过同目录临时文件以 `0600`
-> 权限原子写入，既避免 stdout/stderr 混叠导致 JSON 解析失败，也避免 `/tmp` 中的 cwd、摘要等
-> 会话信息被其他本地用户读取。重定向写法仍可用，但调用方必须自行保证输出分离和文件权限。
+stderr 会打出自检行，例如 `[scan] residues=120 residue_size=1166263 guard_blocked=[]` 和
+`[scan] agents=9 sessions=24 ...`，末行 `✓ DONE`。单个 Agent 扫描或 collector 出错只标注、不拖垮整体
+（collector 出错按「读不到存活集合」处理，guard 会拦截）。
 
-> **为什么用 `run.sh` 而不是 `python3 scripts/scan.py`：** agent 的 cwd 是当前项目目录
-> （如 `/Users/jiyi/Projects/active/<proj>`），不是 skill 根。直接用相对路径会
-> `can't open file '.../scripts/scan.py'`。`scripts/run.sh` 自定位 skill 根再 exec，
-> 从任何 cwd 都能跑。下面 ① / ② / ③ 同理。
-
-`scan.py` 按 `agent_registry` 自动探测各 Agent 是否安装（数据目录是否存在），未装则跳过并标注；单个 Agent 扫描异常只标注「扫描失败」、不拖垮整体。产出统一
-JSON：每个 Agent → 项目 → 会话三级，含每层 size、会话数、mtime、摘要、孤儿标记。
-
-`scan.py` 在 stderr 还会打一行自检 `[scan] agents=N sessions=... orphans=... size=...
-in X.Xs`，方便 agent 区分「真扫到 0」vs「扫坏了」。脚本末行稳定输出 `✓ DONE`。
-扫描结束后无论是否为空态，都必须先执行 Step 1.5；**空态快通道**只能发生在配置清理成功之后。
-若 `sessions == 0 && orphans == 0`，stderr 多打一行
-`✓ 本机 AI 会话状态干净（0 会话 / 0 孤儿），无需清理。`——完成 Step 1.5 后直接跳到 Step S，
-不问决策、不关闭 app、不跑 `precleanup.py`、不生成报告。
-
-各 Agent 的会话/项目定义：
-- **Codex**（`~/.codex/`）：会话 = `state_5.sqlite` 的 `threads` 行（含 `unknown` 等所有 source）；项目按 `cwd` 聚合。
-  扫描同时只读解析 Electron 侧栏状态文件 `~/.codex/.codex-global-state.json`（只删 DB 行会留下
-  点开报「no rollout found」的**侧栏幽灵条目**；thread 引用散布在两代布局的命名空间里，详见
-  铁律段）。存活会话被该文件引用是正常状态（权限/描述/项目分配等元数据），**不打任何
-  「侧栏残留」badge**——2026-09 实测该标记会覆盖几乎所有正常会话，纯属误导，已移除；
-  「UI 命名空间里有 id、threads 表已无」的纯幽灵单列为 agent 层 `ghost_ui_entry_count`
-  （明细在 `ghost_ui_entries`，标题优先取 `thread-titles`，缺失时回退 atom-state 的
-  `thread-descriptions-v1`）。注意侧栏还会显示**账号云端同步**的会话（本地无 threads
-  行/rollout），本地扫描与剪除都看不到它们——见「边界与已知残余风险」。
-- **Antigravity**（`~/.gemini/antigravity/`）：新版会话 = 侧栏索引 `agyhub_summaries_proto.pb` 里的每条记录（id/标题/时间/workspace 均解析自该 proto），按 workspace 路径归类成项目；兼容旧版未迁移时残留的 `conversations/<uuid>.pb`；无对应对话的 brain 目录单列「孤儿残留」。
-- **Claude Code**（`~/.claude/`）：会话 = `projects/<编码路径>/<uuid>.jsonl`；项目 = 该编码目录。
-  真实路径按「session JSONL 顶层 `cwd` → `history.jsonl` 的 project → 编码目录启发式解码」取值；
-  JSONL cwd 即使已不存在仍是权威来源，不继续回退。每个真实 session 都把该路径写入
-  `extra.cwd`；同一编码目录可包含多个不同 cwd，配置清理取所有 session cwd 的并集，不能只看
-  项目级 `real_path`。编码 `project.id` 始终作为删除身份，`label`/`real_path` 只用于展示和孤儿
-  判断。匹配 `/_skill-runtime/releases/<digest>/runner` 的已清理临时目录会标记为「临时 Skill
-  运行目录已清理」；0-jsonl 的空目录单列为 `extra.claude_kind = "orphan_dir"`，不算真实 session。
-- **ZCode**（`~/.zcode/`）：会话 = `cli/db/db.sqlite` 的 `session` 行（`task_type` 区分
-  interactive / subagent_child 子代理，子代理随父会话级联删除）；项目按 `session.path`
-  （真实工作目录）聚合。对话正文存共享库的 `message`/`part`/`session_entry`（字节计入会话
-  size，删行不缩小 db.sqlite 文件）；任务状态来自 `v2/tasks-index.sqlite` 的 `tasks` 行
-  （task_id 与会话 id 一一对应，删除时同步清行）。逐会话卫星 = `cli/{artifacts,exec,
-  image-cache,agents}/sess_<id>/` 与 `cli/rollout/model-io-sess_<id>.jsonl`；无对应 DB 会话的
-  卫星/索引行单列「孤儿残留」。不归属单会话的数据（`cli/log/`、`exec/shell-snapshots`、
-  `v2/checkpoints|logs|crash` 等）不扫。最近 10 分钟内仍有更新的会话标记 `extra.zcode_live`
-  且删除被拒绝（防止删到正在运行的会话——删除 zcode 会话无需也无法先关 zcode 进程）。
-
-- **WorkBuddy**（`~/.workbuddy/`）：会话 = `workbuddy.db.sessions` 本地行 ∪ `projects/<编码cwd>/<sid>.jsonl`
-  （云端行只计数）；项目按 cwd 聚合。删除集合 = jsonl + `<sid>/` + `.file-rollback.ndjson` + `.meta.json`、
-  `file-history/<sid>`、`artifact-index/<sid>.json`（只删索引，不删它指向的产物）、
-  `file-tree-manifests/<sid>.json`、`workspace/sessions/<sid>`，DB 行（sessions / session_usage /
-  session_turn_interruptions），JSON 索引（侧栏快照 items、`app/sessions.json`、
-  `conversationContextUsage.json`），以及已无会话使用的临时工作目录 `~/WorkBuddy/<时间戳>/`
-  （保留非空 `.workbuddy/memory/`）。`logs/`、`audit-log/`、`traces/` 是全局日志，不按会话删。
-- **Cursor**：IDE 会话 = `globalStorage/state.vscdb` 的 `composerHeaders` 行（子代理随父会话级联、
-  `empty-state-draft` 占位不列）；删除 = `cursorDiskKV` 白名单前缀键（`composerData` / `bubbleId` /
-  `checkpointId` / `composerConvHeaders` / `composerTranscriptHeightTail` /
-  `composerRootWriterDiagnostic` / `ofsContent` / `composerDraft`）+ headers 行 +
-  `conversation-search.db` 索引行 + `~/.cursor/projects/*/agent-transcripts/<id>/`。共享内容块
-  `agentKv:blob:*` 引用不透明，不碰。CLI 会话 = `~/.cursor/chats/<hash>/<id>/`（meta.json 给 cwd）。
-  项目壳里的 `mcp-auth.json`、`repo.json` 等文件不碰。
-- **Gemini CLI**（`~/.gemini/tmp/`）：会话 = `chats/session-*.json`；`projects.json` 映射真实路径。
-- **豆包 / Grok Bot（云端型）**：只列 `~/.doubao/chats/<日期>/<名称>/` Agent 工作目录、豆包运行日志 /
-  下载临时目录、Grok 附件暂存与附件 / 链接预览缓存；「缓存」类只清空内容、保留目录。豆包
-  `sdk_storage/<uid>/*.db` 是 SQLCipher 加密消息库（含登录 / 设置），不碰。
-
-### Step 1.5 固定执行：清理 Claude 全局项目配置（不问、不可选）
+### Step 2 清理 Claude 全局项目配置（固定执行）
 
 ```bash
 bash scripts/run.sh cleanup_claude_config.py /tmp/session_scan.json
 ```
 
-`cleanup_claude_config.py` 先校验扫描快照属于当前 HOME、是当前用户拥有的普通 `0600` 文件，再根据
-其中 `extra.claude_kind == "session"` 的 `(project.id, session.id, extra.cwd)` 集合过滤
-`~/.claude.json` 顶层 `projects`：没有任何真实 session 的项目配置全部删除，**即使对应工作目录仍
-存在也删除**；其他顶层键和保留项目值完整保留。清理前和提交前会重新读取 `~/.claude/projects`
-及 `history.jsonl`，实时 session 身份/cwd 与快照有任何增删或变化就以 `session_state_changed` 停止，
-要求重新运行 Step 1。实际删除前将原文件完整备份到固定的
-`~/.claude.json.session-analyzer.bak`（`0600`），每次覆盖最近一次备份，不无限增长；发生冲突时不会
-覆盖既有备份。
+成功后转述 `removed=N`，绝不转述项目键或配置值。退出非零时**立即停止**，
+只报通用失败类别并建议从 Step 1 重试。
 
-Claude Code 没有公开可复用的 `~/.claude.json` 锁协议，因此脚本采用实时 session 复核、配置写前
-重读、同目录临时文件和 `os.replace` 原子替换；这能拒绝可检测的并发更新并避免半写，但无法彻底
-消除最后一次检查与 replace 之间的极短无锁竞态。检测到 `session_state_changed`、快照/配置异常、
-并发变化、备份或替换失败时退出非零，**必须立即停止整个管线**：保留 `/tmp/session_scan.json`，
-不关闭 app、不跑 `precleanup.py`、不生成静态或交互报告；报告入口本身也会拒绝缺少成功标记或标记
-与快照摘要不匹配的请求。只向用户报告脚本输出的通用失败类别并建议从 Step 1 重试，不显示异常
-原文或配置内容。配置不存在、没有待删项均是成功 no-op，仍会生成绑定该快照的 `0600` 成功标记。
+若所有 Agent 的 `residue_count == 0` 且没有 `cli_sessions`，直接跳到 Step S，不起报告。
 
-成功后转述 `removed=N` 和 `backup=created`（若有），但绝不转述项目键或配置值。然后才判断空态：
-空态直达 Step S；非空态进入 Step 2。
+### Step 3 起残留报告
 
-### Step 2 固定决策（扫到东西直接按默认执行，不询问）
-
-先给一句结论先行的摘要（合计占用 / 占用最大的 Agent / 孤儿数），然后**不再用 AskUserQuestion
-询问**，直接按以下写死的默认决策进入 Step 3：
-
-1. **关闭运行中会回写数据的 Agent App：关。**（ChatGPT / Antigravity / WorkBuddy / Cursor / 豆包 /
-   Grok Bot，只关已安装的，宿主永不关。）避免后续删除撞到 app 占用文件；只读扫描已跑完，关不关
-   都不影响结果。**说明**：2026-07-10 起 OpenAI 把独立 Codex APP 合并进了 ChatGPT APP，会话
-   数据（`~/.codex/`）现由 ChatGPT 进程持有，所以删除前要关的是 ChatGPT。脚本里同时保留
-   老的 "Codex" 进程名作为 legacy 兜底。
-2. **开场兜底清理：清。** 跑 `precleanup.py` 清空目录 / 卫星孤儿，默认移废纸篓、可逆。
-3. **报告形态：可删除交互报告**（`server.py`，本 skill 核心价值）。
-
-> 这三项默认已固化，**无需也不要发 AskUserQuestion**。只读静态报告（`build_report.py`）/
-> 「都不要，只看摘要」仍是合法形态，但**仅当用户在对话里主动要求偏离时**才切换；用户没主动说，
-> 就一律走上面三项默认，直接进 Step 3。
-
-### Step 3 按默认固定执行（顺序写死，无分支）
-
-顺序恒为：**① 关 app → ② 兜底清理 → ③ 生成可删除交互报告 → ④ Step S 摘要。** 默认三项全做、
-逐步执行；仅当用户主动要求偏离（别关 app / 换只读报告 / 不要报告）时，才跳过或替换对应那一步。
-
-**① 关闭需要退出的 Agent App**（默认执行；用户主动说「别关」时才跳过，说「别关 Cursor」就加 `--skip cursor`）
-
-```bash
-bash scripts/run.sh close_agents.py
-```
-
-`close_agents.py` 按 `agent_registry` 清单逐个处理已安装 Agent 的 App：先 `osascript quit` 优雅退出
-（等 5 秒），等不到再 `pkill` 强制结束；**Cursor 不强杀**（编辑器可能有未保存内容，退出失败就请用户
-手动退出）；**宿主 App 跳过**。开头先打印「当前宿主：X」，宿主不合适时提示改在 ZCode 里运行，
-**agent 要把这句提示原样转述给用户**。`--only` / `--skip` 接受逗号分隔的 agent key。只关这些 App，
-不动其它进程。脚本会逐步打印检测与关闭过程（如「⚠ 检测到 ChatGPT 正在运行，
-即将自动关闭 ChatGPT…」「✓ 已关闭 ChatGPT」），**agent 要把这些信息如实转述给用户**。
-
-> **为什么关的是 ChatGPT 而不是 Codex**：OpenAI 已于 2026-07-10 把独立 Codex APP 合并进
-> ChatGPT APP，会话数据（`~/.codex/`）现由 ChatGPT 进程持有；老版独立 Codex APP 用户
-> 脚本也兼容（同时检测 `Codex` 进程名）。
->
-> **ZCode 不需要（也不能）关**：正在运行的 zcode CLI 进程往往就是执行本 skill 的 agent
-> 自身，强杀等于自杀。ZCode 的删除安全由「最近 10 分钟仍有活动的会话拒绝删除」兜底
-> （`agent_delete.delete_zcode_sessions` 删前实时复核 `session.time_updated`）。
-
-**② 开场兜底清理**（默认执行；用户主动说「别清」时才跳过）
-
-```bash
-bash scripts/run.sh precleanup.py        # 默认移废纸篓（可逆）；--hard 直接删
-```
-
-```bash
-bash scripts/run.sh agent_delete.py --codex-ghosts   # Codex 侧栏幽灵清扫 + 各 SQLite 孤儿行清扫（App 已退出，门禁可过）
-```
-
-清掉各 Agent 会话数据子树里历史遗留的**空目录**（含只剩 `.DS_Store` 的），Claude
-`session-env`/`file-history`/`tasks` 里**对应会话已不存在的卫星孤儿**，以及 Claude
-`sessions/<pid>.json` 里**进程已不存在（或 pid 被非 Claude 进程复用）的陈旧运行时状态文件**
-——某个 Claude CLI 异常退出没清掉自己的状态文件时留下的残渣。同时清扫 Codex 侧栏状态文件
-里的**全部幽灵条目**（UI 有 id、threads 表已无的残留，实测多由 Codex 原生删除或旧版工具
-遗留）——哪怕本次一个会话都不删，跑完流程侧栏也是干净的。这些都是删会话/退出时没收
-干净的残渣——逐会话删不收空了的 `projects/<dir>`、Codex 删 rollout 留下的空日期目录、旧
-工具遗留的空壳/孤儿——`scan.py`（只读）看不到也不展示。脚本在 stderr 列出清理项、stdout
-末行输出 `✓ DONE`，**agent 把清理条数转述给用户**。
-
-> `sessions/<pid>.json` 的判定靠 `ps -p <pid>` 双重校验：进程不存在、或进程名不含 `claude`
-> （pid 被复用）才算孤儿；活着的 claude 进程一律保留（含当前正在跑的会话自身），非类 Unix
-> 环境查不到进程名时保守保留、绝不误删。
-
-> 新产生的残渣已由删除链路就地收掉（删完会话即清空了的父目录 / 空日期目录），所以这一步
-> 主要是补历史欠账。
-
-**③ 生成报告**（默认走可删除交互报告；用户主动要求「只读静态」/「都不要」时才换形态或跳过）
-
-可删除交互报告（默认）。`server.py` 是常驻服务（`serve_forever`），**必须彻底脱离 agent 的
-输出管道后台运行**，否则会被 harness 回收（报 `exit 144`，但进程其实没死，反而堆叠出互相
-flock 死锁的僵尸实例）。固定用下面这一条起（macOS 无 `setsid`，用 `nohup` + `disown`；
+`server.py` 是常驻服务，必须脱离 agent 的输出管道在后台运行（macOS 无 `setsid`，用 `nohup` + `disown`；
 端口监听可能被沙箱拦，需关沙箱跑）：
 
 ```bash
@@ -294,110 +109,68 @@ nohup bash scripts/run.sh server.py /tmp/session_scan.json </dev/null >/tmp/sess
 disown
 ```
 
-起好后**另起一条命令**读 `/tmp/session-analyzer-server.log` 拿 URL（形如
-`http://127.0.0.1:<port>/`）转告用户；服务的 pid:port 也写在 `/tmp/session-analyzer-server.lock`。
-脚本自带单实例约束，重复起会自动接管旧实例。用完让用户 `kill <pid>` 停（停掉后删除按钮即失效）。
+另起一条命令读 `/tmp/session-analyzer-server.log` 拿 URL（`http://127.0.0.1:<port>/`）转告用户；pid:port
+写在 `/tmp/session-analyzer-server.lock`，用完让用户 `kill <pid>`。服务单实例，重复起会接管旧实例。
 
-`server.py` 起在 127.0.0.1 + 随机端口 + 随机 token，把同一套模板注入启用态 `__DELETE_CONFIG__`。
-按探测结果逐个 Agent 分区对比（运行中需退出的 App 红条提示、🛡 记忆保护行），可展开「项目 → 会话」树；每条会话有「删除」、每个项目有「删除整个项目」、
-每个 Agent 有「🧹 一键清理 N 个孤儿会话」。删除默认移废纸篓（可逆），Codex/索引类硬删项会红色
-二次确认。删除经 `agent_delete.py`，复刻各 Agent 原始清理工具的 removal set（Codex 行+jsonl+
-卫星文件+侧栏状态剪除、Claude jsonl+session 目录、Antigravity 卫星文件 + 侧栏索引 proto 改写）。
+页面上：
+- 每个 Agent 一个分区：真实图标、存活会话数、残留按类别折叠、「清理全部残留」。
+- App 运行中时显示提示条和「关闭并清理」；guard 拦截时显示原因和「我确认这些会话是我删的」。
+- Claude Code / Codex / Antigravity CLI / Cursor 分区底部有「命令行会话」列表，可逐个删除，也可点标题行的「全部删除」一键删掉该 Agent 的全部命令行会话（只删页面打开时已列出的；10 分钟内有更新的跳过，避免删到正在跑的会话；单条失败不影响其余，结果里报失败数）。
+- 顶栏「全部清理」依次清理所有可清理的 Agent，需要退出 App 的会跳过。
 
-**Codex 侧栏幽灵条目（👻 区块）**：Codex 分区顶部单列「侧栏幽灵条目（N）」，展开可看每条的
-id/标题/出现位置，配「🧹 一键清理」按钮。**区块的计数/明细在每次页面加载时实时重算**
-（`codex_ui_state.refresh_codex_ghosts`，server 每次 GET / 都调，`build_report.py` 构建时调）
-——流程 Step 3 ② 在起报告前已清扫过时，页面显示的是清扫后的真实数量（通常为 0，区块整体
-隐藏），绝不拿扫描快照的旧计数误导用户；仅实时重算失败（文件损坏/DB 被锁）才回落快照值。
-清理走同一 `/action` 通道（`scope: "ghost_ui"`），
-**客户端不传任何 id**——ghost 集合由 `agent_delete.cleanup_codex_ui_ghosts()` 在执行时从
-threads 表 + 状态文件**实时重算**（绝不信任扫描快照，防止误删扫描后才新开的会话），规则=
-uuid 形态 ∧ 在白名单命名空间 ∧ 不在 threads 表。App 未退出、数据库被锁、文件非规范格式、
-并发改动任一命中都会整单拒绝且状态文件保持原样。存活会话不出「侧栏残留」badge：被状态
-文件引用是正常状态，删除链路会在删除时自动一并剪除，无需向用户提示。
-
-**幽灵清扫的三个时机**（保证任何清理动作之后侧栏都不留余鬼）：① 每个 Codex 删除按钮
-（单会话/整项目/孤儿批量）背后，剪除范围 = 被删 id ∪ 当前全部幽灵，一次写入；② 默认流程
-Step 3 ② 固定跑 `agent_delete.py --codex-ghosts` 全量清扫；③ 报告上的 👻 一键清理按钮
-作为兜底入口。**幽灵清理不放在扫描阶段**：扫描是只读铁律（报告闸门与竞态校验都依赖快照
-不可变），且扫描时 ChatGPT 通常仍在运行（写门禁必然拒绝）——检测在扫描、清理在关 App
-之后，各归其位。
-
-只读静态报告（仅分享/留存，无删除按钮，`file://` 打开碰不到本地服务）：
+只读静态报告（分享 / 留存，无按钮）：
 
 ```bash
 bash scripts/run.sh build_report.py /tmp/session_scan.json ~/Desktop/session-report.html && open ~/Desktop/session-report.html
 ```
 
-`build_report.py` 注入 `__DELETE_CONFIG__ = null`，渲染成纯只读报告。默认输出
-`~/Desktop/session-report.html`，第二个参数可指定任意路径。
-
-**排障：网页上没有删除按钮** = 开的是静态报告（改用 `server.py`），或服务已被 Ctrl+C 停掉。
-
 ### Step S 对话里给摘要
 
-报告生成后（或配置清理成功后由空态快通道直达此处），在对话里给结论先行的一段话：全部
-Agent 合计占用、占用最大的 Agent、孤儿会话总数、最该先关注的项，以及 Claude 配置清理删除条目数和
-是否创建备份。细节让用户看 HTML；摘要不得展示任何 `~/.claude.json` 项目键或值。
-摘要还要带上：本次宿主是否合适（`host.fit == "avoid"` 时明确建议改在 ZCode 里重跑）、哪些 Agent 因 App
-未能关闭而无法删除、云端型 Agent 的云端会话需在 App 内删除。
+结论先行：哪些 Agent 有残留、共多少条多大、最该先清哪个；Claude 配置清理删了几条；
+guard 拦截了哪些 Agent 及原因；需要退出哪些 App；宿主不合适时（`host.fit == "avoid"`）建议换到 ZCode
+里运行；云端型 Agent 的云端会话需在 App 内删除。不展示 `~/.claude.json` 内容。
 
-**扫描 JSON 结构**（读它做摘要时照此取值，别猜——`agents` 是 **list** 不是 dict，对它用
-`.items()` 会报错）：
+**扫描 JSON v2 结构**（`agents` 是 list）：
 
 ```jsonc
 {
-  "generated_at": 0, "scan_seconds": 0.0, "home": "/Users/<user>",
-  "host": { "key": "zcode", "name": "ZCode", "fit": "recommended", "reason": "...",
-            "recommended": "zcode", "recommended_name": "ZCode" },   // fit: recommended | ok | avoid
-  "agents": [                      // ← list，直接遍历
-    {
-      "key": "codex",             // codex | antigravity | claude | zcode | workbuddy | cursor | gemini | doubao | grok
-      "icon": "🟦", "kind": "local",   // kind: local | cloud（云端型只列本地缓存）
-      "hard_delete": true, "must_close": ["ChatGPT"], "memory": ["~/.codex/AGENTS.md"],
-      "name": "Codex",
-      "installed": true,           // false 时 projects 为空，跳过
-      "note": "...",
-      "project_count": 0, "session_count": 0,
-      "total_size": 0,             // 字节
-      "orphan_session_count": 0,
-      "ghost_ui_entry_count": 0,     // 仅 codex：侧栏状态文件里的幽灵条目数（UI 有 id、threads 表已无）
-      "ghost_ui_entries": [          // 仅 codex：幽灵明细（id/title/出现的白名单 key）
-        { "id": "...", "title": "...", "keys": ["projectless-thread-ids"] }
-      ],
-      "projects": [                // ← list
-        {
-          "id": "...", "label": "...", "real_path": "...",
-          "orphan": false,
-          "orphan_reason": null,       // missing_workdir | temporary_skill_runtime | null
-          "session_count": 0, "size": 0,
-          "sessions": [            // ← list
-            { "id": "...", "title": "...", "snippet": "...",
-              "mtime": 0, "size": 0, "extra": {
-                "claude_kind": "session", // 真实 Claude session；0-jsonl 合成项为 orphan_dir
-                "cwd": "/path/from-jsonl-or-history-or-fallback" // 仅真实 Claude session
-                // 仅 ZCode 会话另有：task_type（interactive|subagent_child）、parent_id、
-                // archived、task_status/model（来自 v2 任务索引）、zcode_live（10 分钟内活跃）
-              }
-            }
-          ]
-        }
-      ]
-    }
-  ]
+  "schema": 2, "generated_at": 0, "home": "/Users/<user>",
+  "host": {"key": "claude", "name": "Claude Code", "fit": "ok", "reason": "...", "recommended": "zcode"},
+  "agents": [{
+    "key": "codex", "name": "Codex", "installed": true, "kind": "local",
+    "icon_bundle_id": "com.openai.codex", "icon_app": "/Applications/ChatGPT.app",
+    "must_close": ["ChatGPT", "Codex"], "memory": ["~/.codex/AGENTS.md"],
+    "live": {"count": 8, "size": 0},
+    "guard": {"ok": true, "reason": null, "previous_count": 8},
+    "residues": [{"rid", "agent", "session_id", "title", "category", "location", "size",
+                  "reversible", "report_only", "target"}],
+    "residue_count": 103, "residue_size": 176568,     // 不含 report_only
+    "cli_sessions": [{"id", "title", "cwd", "mtime", "size", "project_id"}],
+    "projects": [ /* v1 的项目 → 会话树，只读展示用 */ ]
+  }]
 }
 ```
 
-各 Agent 的 `total_size / session_count / project_count / orphan_session_count` 已预聚合，
-摘要直接取用，不必自己累加 sessions。
+`category` 取值：`db_row` 数据库行、`log` 日志、`ui_state` 侧栏 / 界面状态、`index` 索引条目、
+`satellite` 会话卫星文件、`output_dir` 输出目录、`legacy_file` 遗留文件、`local_cache` 本地缓存。
 
-## 与 storage-analyzer 的区别
+## 已知边界
 
-两者同构（一模板两入口、扫描只读、网页可一键删），互补之处在范围：
-
-- `storage-analyzer`：扫整机磁盘，按 `🟢自动清理 / 🟡需判断 / 🔴谨慎清理` 给出可执行处置。
-- `session-analyzer`（本 skill）：只扫本机已安装 AI Agent 的会话数据，按「Agent → 项目 → 会话」
-  盘点占用，网页上按会话/项目删除，复刻各 Agent 原始清理工具的 removal set。
+- **Codex 侧栏里的云端会话**：侧栏会显示账号云端同步的会话（本地没有 threads 行和 rollout），本地清理
+  管不到。删除方法：侧栏右键 →「永久删除」（2026-11 起菜单里已有，不必先归档）。
+- **Codex 侧栏状态库 settings**：`prompt-history`（输入框 ↑ 翻出的提示词历史，按会话 id 分组）、
+  `thread-user-activity-times-v1`（键是 `["local","<id>"]`）、`client-thread-bindings-v1`（值是会话 id）
+  按条目清理已删会话。`electron-thread-read-state-v1` 只存哈希身份、`draft-thread-identities-v1` 是未发送
+  草稿的 id，两者都不是残留，不处理。
+- **Codex 存储迁移**：2026-11-27 起侧栏状态从 `.codex-global-state.json` 迁到
+  `.codex-global-state.sqlite`。旧 json 与 `sqlite/codex-dev.db` 比新库旧 24 小时以上时才列为遗留文件。
+  `state_5.sqlite` 的 `projects` 表不自动清理（无法确证 App 的行为）。
+- **Antigravity 索引格式**：2026-11 起侧栏索引顶层多了 field2 附加记录（会话 id + 时间戳），解析器已兼容；
+  App 与 CLI 会互相引用对方的会话，判残留时两端存活集合合并计算。
+- **Claude 已归档 btw 旁支**：主会话里点 btw 问完关掉，桌面版会把旁支标成已归档，但归档列表不显示旁支，App 里看不到也删不掉。所有引用索引都是「已归档 + `forkedFromSessionId`」的会话：父会话索引全不在了 → 残留（jsonl、卫星、`local_<id>.json` 一起进废纸篓）；父会话还在 → 列进「命令行会话」，标题带「已归档旁支 ·」，单独删除时连同桌面索引一起删。未归档的旁支、普通已归档会话都不动（App 归档列表里能看到）。
+- **Cursor 已归档会话在哪看**：Agents 窗口侧栏「Repositories」右边的筛选图标（Customize Sidebar）→ Filters → **Archived**，侧栏就只显示已归档的，条目上有「Unarchive」；筛选菜单里「Reset」恢复默认。经典 IDE 界面则在 Agent 历史列表底部折叠的「Archived (N)」。
+- **Claude 桌面版**：一个桌面会话续聊后可能对应多个命令行会话 id，目前按 `cliSessionId` 与
+  `lastAssistantCliSessionId` 判活；如果出现其他引用字段，宁可漏报也不误删。
 
 ## 文件结构
 
@@ -405,79 +178,33 @@ Agent 合计占用、占用最大的 Agent、孤儿会话总数、最该先关�
 session-analyzer/
 ├── SKILL.md
 ├── scripts/
-│   ├── agent_registry.py          # Agent 注册表：探测 / 关闭清单 / 记忆保护 / 宿主判定 / 删除门禁
-│   ├── agent_common.py            # 新插件共用工具（体积、只读 SQLite、JSON 原子改写）
-│   ├── agents_workbuddy.py        # WorkBuddy 扫描 + 删除 + 卫星孤儿兜底
-│   ├── agents_cursor.py           # Cursor IDE / CLI 扫描 + 删除
-│   ├── agents_gemini.py           # Gemini CLI 扫描 + 删除
-│   ├── agents_cloud.py            # 豆包 / Grok Bot 本地缓存扫描 + 清理
-│   ├── scan.py                    # 只读扫描全部已安装 Agent → JSON（含宿主判定、Codex 侧栏幽灵标记）
-│   ├── codex_ui_state.py          # Codex 侧栏状态文件唯一读写入口：解析/白名单剪除/门禁写
-│   ├── cleanup_claude_config.py   # 扫描后过滤 ~/.claude.json 顶层 projects
-│   ├── close_agents.py            # 按注册表关闭需退出的 App，宿主永不关（默认执行）
-│   ├── precleanup.py              # 开场兜底：清空目录 + Claude 卫星孤儿 + 陈旧进程状态文件（默认废纸篓）
-│   ├── agyhub_summaries.py        # Antigravity 索引 .pb 解析 + 按 id 剔除（scan/删除共用）
-│   ├── build_report.py            # 注入 DELETE_CONFIG=null → 静态只读报告（入口一）
-│   ├── server.py                  # 本地服务，注入启用态配置 → 带删除的交互报告（入口二）
-│   └── agent_delete.py            # 各 Agent 的删除处理器（server.py 调用）
-├── tests/
-│   ├── test_scan.py               # Claude cwd/orphan + 快照权限 + Codex 只读回归测试
-│   ├── test_cleanup_claude_config.py # 配置清理安全、session 竞态和备份测试
-│   ├── test_codex_ui_state.py     # 侧栏状态解析/剪除/门禁/幂等/删除链路收尾测试
-│   ├── test_report_gate.py        # 清理成功标记与报告入口闸门测试
-│   ├── test_zcode.py              # ZCode 扫描 / 删除测试
-│   └── test_new_agents.py         # 注册表 / 宿主判定 / WorkBuddy / Cursor / Gemini / 云端型 / 分发测试
+│   ├── agent_registry.py          # Agent 注册表：探测 / 关闭清单 / 记忆保护 / 宿主判定 / 门禁 / 图标来源
+│   ├── residue.py                 # 残留数据模型与 collector 分派（v2 核心契约）
+│   ├── guard.py                   # 存活集合异常即停
+│   ├── residue_claude.py          # Claude：桌面版删除标记 + 卫星孤儿 + F7 命令行会话删除
+│   ├── residue_codex.py           # Codex：各库孤儿行、文件孤儿、遗留文件
+│   ├── codex_state_db.py          # Codex 新侧栏状态库（.codex-global-state.sqlite）白名单解析 / 剪除
+│   ├── residue_antigravity.py     # Antigravity App 残留
+│   ├── agents_agy_cli.py          # Antigravity CLI：扫描 + 残留 + 单会话删除
+│   ├── residue_misc.py            # ZCode / WorkBuddy / Cursor / 豆包 / Grok Bot 残留
+│   ├── app_icons.py               # 从已安装 App 提取真实图标
+│   ├── scan.py                    # 只读扫描 → v2 JSON
+│   ├── cleanup_claude_config.py   # 过滤 ~/.claude.json 顶层 projects
+│   ├── server.py                  # 本地服务：/clean /delete /delete-cli-all /guard-ack
+│   ├── build_report.py            # 静态只读报告
+│   ├── close_agents.py            # 关闭需退出的 App（「关闭并清理」调用；也可命令行单独跑）
+│   ├── agyhub_summaries.py        # Antigravity 索引 proto 解析 / 剔除
+│   ├── agent_delete.py            # 底层删除原语（废纸篓、jsonl 重写、空目录收尾等）
+│   ├── agent_common.py            # 共用工具（体积、只读 SQLite、JSON 原子写）
+│   ├── agents_workbuddy.py / agents_cursor.py / agents_cloud.py   # 各 Agent 的扫描与删除原语
+│   └── codex_ui_state.py          # 旧版 Codex 侧栏 json 解析（遗留，兼容用）
+├── tests/                         # unittest：python3 tests/<文件>.py
 └── assets/
-    └── report_template.html       # 报告模板（只读/删除两态，看 __DELETE_CONFIG__ 切换）
+    └── report_template.html       # 报告模板（CFG 为 null 时只读）
 ```
-
-## Codex 侧栏幽灵条目：边界与已知残余风险
-
-- **2026-10 新增存储（thread_id 孤儿行由 `cleanup_codex_db_orphans()` 清扫，`--codex-ghosts`
-  同时执行）。** 删会话与孤儿清扫共用同一份目标表：`sqlite/codex-dev.db` 的
-  `local_thread_catalog`（新版侧栏目录）/ `local_thread_catalog_scan_entries` /
-  `thread_timeline_ledger` / `inbox_items` / `automation_runs`，`sqlite/codex-thread-summaries-dev.db`
-  的 `thread_turn_summaries`，`thread_history_1.sqlite` 的 `thread_turns` / `thread_items` /
-  `thread_realtime_items` / `thread_history_projection_state`。判定 = thread_id 不在
-  `state_5.sqlite.threads`；`local_thread_catalog` 与 ledger 只清 `host_id='local'`，
-  summaries 只清 `host_key LIKE 'local%'`——目录里有 `chatgpt:<account>:...` 的**云端 host 行**，
-  绝不碰。门禁同幽灵清扫：App 必须已退出、threads 表须可 `mode=ro` 读、活集合为空则拒绝。
-  这些表**不决定侧栏显示什么**（实测侧栏幽灵 0 时它们仍有孤儿），清它们只是释放空间/去残渣。
-- **侧栏仍显示、点开报不存在 = 云端条目，先查本地再下结论。** 先看 scan 的
-  `ghost_ui_entry_count` 与 `local_thread_catalog`：都为 0 就不是本地问题，给用户转述
-  「悬停条目 ⋯ →「归档聊天」→ 设置 →「已归档聊天」→ 垃圾桶删除」两步。相关上游 issue：
-  openai/codex #53720（侧栏条目删不掉）、#53937（侧栏保留已不存在会话的引用）。
-- `~/.codex/sqlite/state_5.sqlite`（2026-06 的旧副本）不是现行库，scan/删除只用
-  `~/.codex/state_5.sqlite`；`~/.codex/..codex-global-state.json.tmp-*` 与 `.bak` 是 App 遗留，
-  本 skill 不处理。
-
-- **`state_5.sqlite` 的 `projects` 行不自动删除。** 项目下所有会话删光后 `projects` 行会
-  残留，侧栏项目分组随之残留；但无法在本机确证 Codex 原生删除是否清理这些行
-  （Codex/ChatGPT 是闭源 Electron 应用，无公开删除协议可复刻），按「不确定则不做」原则，
-  本 skill 不碰 `projects` 表。如需手工清理：退出 ChatGPT 后用 sqlite3 删除
-  `projects` 中无任何 `threads.cwd` 引用的行（操作前自行备份 `state_5.sqlite`）。
-- **侧栏列表大量来自账号云端，本地剪除管不到（2026-09 实测的主行为，不再是边缘情况）。**
-  侧栏显示的会话 = 本地 threads ∪ 账号云端同步的会话（含其他设备/网页创建、本地从未有
-  threads 行和 rollout 的条目；同名会话在云端还可以有自己的 id，本地删掉本地副本后云端
-  副本依旧出现，点开报 no rollout found）。本地删除+剪除后重开 App，云端条目仍然在——
-  这不是删除失败，是数据在云端。本 skill 的剪除负责清光本地缓存残渣（描述/权限/输出目录
-  映射等），让侧栏不再从本地状态里拉出任何已删会话的痕迹。**云端条目的根除办法（注意：
-  侧栏右键/悬停菜单里没有删除项，这是 Codex 的已知设计，见 OpenAI 帮助文档
-  「How to archive and delete Codex chats」与 openai/codex#13018）：先归档、再到设置里删
-  ——① 悬停侧栏条目 → 标题旁 ⋯ 菜单 →「归档聊天」；② 设置 →「已归档聊天」→ 悬停条目
-  → 点垃圾桶图标确认删除（此步才删云端记录，30 天内从 OpenAI 系统彻底清除、不可恢复；
-  该页也有「全部归档/删除全部」的批量入口）。** 给用户转述 Codex 删除结果时应带上这两步
-  操作指引，不要说「在侧栏右键删除」——那个入口不存在。
-- **为什么 CLI `codex` 进程不参与运行门禁**：`.codex-global-state.json` 是 Electron 侧栏
-  状态，只有 ChatGPT App（内嵌 Codex）/遗留独立 Codex App 会重写；Rust 的 `codex` CLI
-  引擎不碰它。若把 CLI 进程也纳入 pgrep 门禁，日常 CLI 会话会让清理永远不可用。
 
 ## 依赖与运行前提
 
-- 纯 **Python 3 标准库**，零第三方依赖。
-- macOS 自带 `python3`、`osascript`（关闭 app、移废纸篓用），开箱即用；首次移废纸篓会弹访达
-  自动化授权，点允许即可。
-- Windows：命令里的 `python3` 改用 `python` 或 `py -3`；`close_agents.py` 用 `taskkill` 代替
-  `pkill`、`server.py` 移废纸篓走 `SHFileOperationW`，已写但未在真实 Windows 实测。
-- 本 skill 是 agent 驱动：扫描产出数据后由 agent 在对话里给摘要，交互报告由用户在浏览器里
-  查看与删除（`server.py` 用完按 Ctrl+C 停，按钮即失效）。
+- 纯 **Python 3 标准库**，零第三方依赖；macOS 自带 `osascript`（关 App、移废纸篓、提取图标）。首次移废纸篓
+  会弹访达自动化授权。
+- Windows：未实测；图标提取在非 macOS 上直接返回空，页面显示名称首字。

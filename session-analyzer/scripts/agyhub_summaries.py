@@ -17,6 +17,7 @@ protobuf 索引，而不再是 conversations/<uuid>.pb。删 conversations 文�
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -56,21 +57,45 @@ def _iter_fields(b: bytes):
             return  # 未知 wire type：停止（容错）
 
 
-def _top_records(data: bytes) -> list[tuple[str | None, bytes]]:
-    """切出顶层每条 field1 记录，返回 [(主uuid, 该条原始字节)]。非预期结构则返回空。"""
-    recs: list[tuple[str | None, bytes]] = []
+def _aux_id(payload: bytes) -> str | None:
+    """顶层 field2 附加记录（2026-11 起出现）：{1: 会话 uuid, 2: 时间戳 varint}。"""
+    ids = [v for f, wt, v in _iter_fields(payload) if f == 1 and wt == 2]
+    if len(ids) != 1:
+        return None
+    try:
+        sid = ids[0].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return sid if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid) else None
+
+
+def _top_records_all(data: bytes) -> list[tuple[str | None, bytes, str]]:
+    """切出顶层每条记录，返回 [(会话uuid, 原始字节, kind)]；kind = entry（field1 会话条目）
+    或 aux（field2 附加记录，按会话 id 引用）。出现其他顶层字段则返回空（安全优先）。"""
+    recs: list[tuple[str | None, bytes, str]] = []
     i, n = 0, len(data)
     while i < n:
         start = i
         key, i = _read_varint(data, i)
         f, wt = key >> 3, key & 7
-        if f != 1 or wt != 2:
-            return []  # 不是预期的"重复 field1"结构，放弃（安全优先）
+        if wt != 2 or f not in (1, 2):
+            return []  # 不认识的顶层结构，放弃
         ln, i = _read_varint(data, i)
         payload = data[i:i + ln]
         i += ln
-        recs.append((_entry_id(payload), data[start:i]))
+        if f == 1:
+            recs.append((_entry_id(payload), data[start:i], "entry"))
+        else:
+            aux = _aux_id(payload)
+            if aux is None:
+                return []
+            recs.append((aux, data[start:i], "aux"))
     return recs
+
+
+def _top_records(data: bytes) -> list[tuple[str | None, bytes]]:
+    """只取 field1 会话条目：[(主uuid, 该条原始字节)]。非预期结构则返回空。"""
+    return [(uid, raw) for uid, raw, kind in _top_records_all(data) if kind == "entry"]
 
 
 def _entry_id(payload: bytes) -> str | None:
@@ -169,14 +194,15 @@ def remove_entries(data: bytes, drop_ids: set) -> tuple[bytes, list]:
 
     保留记录原始字节逐字节复制；若结构不符预期则原样返回、不删（安全优先）。
     """
-    recs = _top_records(data)
+    recs = _top_records_all(data)
     if not recs:
         return data, []
     kept = bytearray()
     removed = []
-    for uid, rec in recs:
+    for uid, rec, kind in recs:
         if uid in drop_ids:
-            removed.append(uid)
+            if kind == "entry":
+                removed.append(uid)
         else:
             kept += rec
     return bytes(kept), removed
@@ -198,3 +224,89 @@ def remove_from_index(pb_path: Path, drop_ids: set) -> list:
         tmp.write_bytes(new_data)
         os.replace(tmp, pb_path)
     return removed
+
+
+def strict_records(data: bytes) -> list[tuple[str, bytes]]:
+    """严格验证已知索引结构，失败抛 ValueError；不改变旧解析器的容错行为。
+
+    CLI 的 jetbox 格式未确证，必须完整消费 wire 数据、确认每条主键为 UUID，
+    才能借用 App 的整条记录剔除逻辑。空字节是合法的空索引。
+    """
+    def varint(buf, pos):
+        value = 0
+        for shift in range(0, 70, 7):
+            if pos >= len(buf):
+                raise ValueError("索引截断")
+            byte = buf[pos]
+            pos += 1
+            if shift == 63 and byte > 1:
+                raise ValueError("索引整数溢出")
+            value |= (byte & 127) << shift
+            if not byte & 128:
+                return value, pos
+        raise ValueError("索引整数溢出")
+
+    def fields(buf):
+        pos = 0
+        while pos < len(buf):
+            start = pos
+            key, pos = varint(buf, pos)
+            field, wire = key >> 3, key & 7
+            if not 0 < field < (1 << 29):
+                raise ValueError("索引字段无效")
+            if wire == 0:
+                value, pos = varint(buf, pos)
+            elif wire in (1, 2, 5):
+                if wire == 2:
+                    length, pos = varint(buf, pos)
+                else:
+                    length = 8 if wire == 1 else 4
+                end = pos + length
+                if end > len(buf):
+                    raise ValueError("索引截断")
+                value = buf[pos:end]
+                pos = end
+            else:
+                raise ValueError("未知索引 wire 类型")
+            yield field, wire, value, buf[start:pos]
+
+    records = []
+    for field, wire, payload, raw in fields(data):
+        if (field, wire) == (2, 2):
+            # 附加记录 {1: 会话 uuid, 2: 时间戳}：只校验结构，不作为会话条目返回
+            aux = list(fields(payload))
+            if [(f, w) for f, w, _, _ in aux] != [(1, 2), (2, 0)] or _aux_id(payload) is None:
+                raise ValueError("未知索引附加记录结构")
+            continue
+        if (field, wire) != (1, 2):
+            raise ValueError("未知索引顶层结构")
+        entry = list(fields(payload))
+        ids = [value for f, w, value, _ in entry if (f, w) == (1, 2)]
+        if len(ids) != 1:
+            raise ValueError("索引缺少唯一会话主键")
+        try:
+            sid = ids[0].decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("索引会话主键无效") from None
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+            raise ValueError("索引会话主键无效")
+        # 摘要正文也是 message；字符串字段保持不透明，不猜测嵌套 schema。
+        for f, w, value, _ in entry:
+            if f == 2:
+                if w != 2:
+                    raise ValueError("未知索引摘要结构")
+                list(fields(value))
+        records.append((sid, raw))
+    return records
+
+
+def validated_remove_entries(data: bytes, drop_ids: set) -> tuple[bytes, list]:
+    """先严格解析，再剔除并复核保留记录（含顺序和原始字节）完全一致。"""
+    before = strict_records(data)
+    updated, removed = remove_entries(data, drop_ids)
+    expected = [(sid, raw) for sid, raw in before if sid not in drop_ids]
+    if strict_records(updated) != expected:
+        raise ValueError("索引剔除后校验失败")
+    if removed != [sid for sid, _ in before if sid in drop_ids]:
+        raise ValueError("索引删除集合不一致")
+    return updated, removed

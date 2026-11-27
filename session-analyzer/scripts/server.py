@@ -56,8 +56,11 @@ def tab_already_open(url: str) -> bool:
                 inner = '(URL of every tab of every window)'
             else:
                 inner = '(URL of tabs of windows)'
+            # 先判断是否在运行：直接 tell 一个没开的 App 会把它启动起来（每次唤起 Safari 的根因）
             script = (
-                f'tell application "{app}" to return (({inner}) as string) contains "{url}"'
+                f'if application "{app}" is running then\n'
+                f'tell application "{app}" to return (({inner}) as string) contains "{url}"\n'
+                f'end if\nreturn "false"'
             )
             out = subprocess.run(
                 ["osascript", "-e", script],

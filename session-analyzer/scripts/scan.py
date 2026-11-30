@@ -450,6 +450,9 @@ def scan_claude() -> dict:
         "installed": projects_dir.exists(),
         "note": "",
         "projects": [],
+        # 未安装时直接返回：补齐计数键，与其他扫描器 / main 的异常兜底字典同一契约
+        "project_count": 0, "session_count": 0, "total_size": 0,
+        "orphan_session_count": 0,
     }
     if not agent["installed"]:
         return agent

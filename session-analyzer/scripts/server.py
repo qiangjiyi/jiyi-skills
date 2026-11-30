@@ -339,7 +339,13 @@ def handle_delete_all(req):
             try:
                 result = residue.delete_cli_session(key, sid)
             except Exception as exc:
-                total["failed"].append({"rid": f"{key}:session:{sid}", "error": type(exc).__name__})
+                # 子 Agent 会随父会话一起删掉，轮到它时已不在存活集合里，不算失败。
+                try:
+                    gone = sid not in {s["id"] for s in residue.collect_agent(key)["cli_sessions"]}
+                except Exception:
+                    gone = False
+                if not gone:
+                    total["failed"].append({"rid": f"{key}:session:{sid}", "error": type(exc).__name__})
                 continue
             for field in ("cleaned", "trashed_bytes", "hard_deleted"):
                 total[field] += result.get(field, 0)

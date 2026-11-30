@@ -347,6 +347,24 @@ class ServerV2Test(unittest.TestCase):
         self.assertEqual(body["result"]["failed"], [{"rid": "claude:session:a", "error": "ValueError"}])
         self.assertNotIn("SECRET", json.dumps(body))
 
+    def test_delete_all_child_removed_with_parent_is_not_failure(self):
+        parent_child = [{"id": "parent", "mtime": 0}, {"id": "child", "mtime": 0}]
+        self.collected["cli_sessions"] = parent_child
+        self.data["agents"][1]["cli_sessions"] = [{"id": "parent"}, {"id": "child"}]
+
+        def delete(key, sid):
+            if sid == "child":
+                raise ValueError("会话不在当前可删除集合中")
+            # 父会话删除时子 Agent 一并删掉
+            self.collected["cli_sessions"] = []
+            return self.result
+
+        self.delete.side_effect = delete
+        status, body = self.post("/delete-cli-all", agent="claude")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["result"]["failed"], [])
+
     def test_cursor_ide_delete_requires_closed_app(self):
         self.data["agents"].append({"key": "cursor", "installed": True,
                                     "cli_sessions": [{"id": "ide1"}, {"id": "cli1"}]})

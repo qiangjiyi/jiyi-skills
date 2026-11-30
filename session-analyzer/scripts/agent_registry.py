@@ -56,6 +56,7 @@ WORKBUDDY = App("WorkBuddy", "WorkBuddy", "/WorkBuddy.app/Contents/MacOS/", "Wor
 CURSOR = App("Cursor", "Cursor", "/Cursor.app/Contents/MacOS/", "Cursor.exe")
 DOUBAO = App("豆包", "Doubao", "/Doubao.app/Contents/MacOS/", "Doubao.exe")
 GROK = App("Grok Bot", "Grok Bot", "/Grok Bot.app/Contents/MacOS/", "Grok Bot.exe")
+T3CODE = App("T3 Code", "T3 Code (Beta)", "/T3 Code", "T3 Code.exe")
 
 AGENTS: tuple[AgentSpec, ...] = (
     AgentSpec(
@@ -158,6 +159,19 @@ AGENTS: tuple[AgentSpec, ...] = (
         host_fit="avoid",
         host_reason="清理本地缓存前必须退出 Grok Bot",
         close_note="会话在云端；清理本地缓存前必须退出",
+    ),
+    AgentSpec(
+        key="t3code", icon_bundle_id="com.t3tools.t3code", icon_app="/Applications/T3 Code (Beta).app",
+        name="T3 Code", hard_delete=True,
+        detect=(HOME / ".t3" / "userdata" / "statev2.sqlite", HOME / ".t3" / "userdata"),
+        apps=(T3CODE,),
+        host_markers=("/T3 Code", "/.t3/tools/", "/.t3/userdata/"),
+        host_fit="avoid",
+        host_reason="清理 T3 Code 数据库和内置 Provider 残留前必须先退出 T3 Code，会连同当前对话一起退出",
+        memory=("~/.t3/userdata/settings.json", "~/.t3/userdata/keybindings.json",
+                "~/.t3/userdata/secrets/", "~/.t3/userdata/providers/*/AGENTS.md",
+                "~/.t3/userdata/providers/*/config/"),
+        close_note="运行时持有 statev2.sqlite WAL 和内置 Provider 进程，清理残留前必须退出",
     ),
 )
 

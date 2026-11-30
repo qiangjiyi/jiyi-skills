@@ -53,7 +53,7 @@ jiyi-skills/
 
 ## 🧹 session-analyzer
 
-各 AI Agent 自带的删除往往删不干净（Claude 桌面版只隐藏不删、Codex 侧栏状态库留引用、Antigravity CLI 没有删除命令）。本 skill 自动探测本机装了哪些 Agent（**Claude Code / Codex / Antigravity / Antigravity CLI / ZCode / WorkBuddy / Cursor / 豆包 / Grok Bot**），只读扫描出「会话已删、数据还在」的**残留**，在本地网页上按 Agent 一键清理。
+各 AI Agent 自带的删除往往删不干净（Claude 桌面版只隐藏不删、Codex 侧栏状态库留引用、Antigravity CLI 没有删除命令）。本 skill 自动探测本机装了哪些 Agent（**Claude Code / Codex / Antigravity / Antigravity CLI / ZCode / WorkBuddy / Cursor / 豆包 / Grok Bot / T3 Code**），只读扫描出「会话已删、数据还在」的**残留**，在本地网页上按 Agent 一键清理。
 
 **它能做什么**
 
@@ -62,7 +62,7 @@ jiyi-skills/
 - 🧩 **残留分类**：数据库行、日志、侧栏状态、索引条目、卫星文件、输出目录、遗留文件、本地缓存，按 Agent 分区折叠展示，带本机 App 的真实图标。
 - 🛡️ **存活集合异常即停**：读不到存活记录、存活数归零或骤降时，该 Agent 不允许清理，需用户确认。
 - 🗑️ **服务端实时重算**：点「清理」时服务端重新扫描，只清当次算出的残留；文件进废纸篓，数据库行 / 索引条目直接硬删（页面红字二次确认）；记忆文件永远保留。
-- 🧾 **自带删不掉的会话**：Claude Code / Codex / Antigravity CLI 的命令行会话、Cursor 的全部会话，可在页面上逐个或一键删除（10 分钟内活跃的不删）。
+- 🧾 **自带删不掉的会话**：Claude Code / Codex / Antigravity CLI 的命令行会话、ZCode 与 Cursor 的全部会话，可在页面上逐个或一键删除（10 分钟内活跃的不删）。
 - 📄 **静态报告**：可选导出无按钮的只读 HTML，便于分享留存。
 
 **快速开始**

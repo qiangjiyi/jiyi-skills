@@ -4,10 +4,10 @@ description: >
   AI Agent 会话残留检测与清理助手。用户在各 AI Agent 自己的界面里删掉会话后，自带删除往往删不
   干净（Claude 桌面版只隐藏不删记录、Codex 侧栏状态库留引用、Antigravity CLI 根本没有删除命令）。
   本 skill 自动探测本机装了哪些 Agent（Claude Code、Codex、Antigravity、Antigravity CLI、ZCode、
-  WorkBuddy、Cursor、豆包、Grok Bot），只读扫描出「会话已删、数据还在」的残留（数据库行、日志、
+  WorkBuddy、Cursor、豆包、Grok Bot、T3 Code），只读扫描出「会话已删、数据还在」的残留（数据库行、日志、
   侧栏状态、卫星文件、输出目录、遗留文件、本地缓存），生成带真实 App 图标的网页报告，按 Agent
   一键清理（文件和数据库行都直接删除，不进废纸篓、不留备份；记忆文件永远保留）。Claude Code 命令行、
-  Codex 命令行任务、Antigravity CLI、Cursor、Antigravity App 的会话会在报告里逐条列出，可以在页面上
+  Codex 命令行任务、Antigravity CLI、ZCode、Cursor、Antigravity App 的会话会在报告里逐条列出，可以在页面上
   点名删除。
   务必在以下场景使用：用户说"会话删了还有残留""删得不彻底""清理 AI 会话残留""Claude 删了的会话
   还占空间""Codex 侧栏还有旧标题""no rollout found""幽灵条目""agy 会话怎么删""会话太多"
@@ -38,13 +38,14 @@ description: >
 | Codex | `state_5.sqlite` 的 `threads` | `.codex-global-state.sqlite` 白名单引用、各库孤儿行、`logs_2` 日志、shell 快照、visualizations、writer lock、旧版遗留文件 | **ChatGPT** | ✅ `codex exec` 命令行任务（App 侧栏看不到，10 分钟内活跃的不删） |
 | Antigravity | 侧栏索引 proto + `conversation_summaries.db`（并上 CLI 存活集合），扣掉父会话已删的子 Agent | 孤儿会话文件、`app_storage.json` 布局键、父会话已删的子 Agent（proto 条目 + 库行） | **Antigravity** | ✅ 全部存活会话逐条列出（含 0 步空会话、只在数据库里的行）；需先退出 Antigravity，子 Agent 随父会话删 |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversation_summaries.db`（并上 App 存活集合） | 孤儿会话文件、30 天前的日志 | 否（`agy` 进程运行中拒删） | ✅ 全部会话 |
-| ZCode | `cli/db/db.sqlite` 的 `session` | 孤儿卫星目录 / rollout / 任务索引行 / 消息行 | 否（10 分钟内活跃的不清） | ❌ |
+| ZCode | `cli/db/db.sqlite` 的 `session` | 孤儿卫星目录 / rollout / 任务索引行 / 消息行 | 否（10 分钟内活跃的不清） | ✅ 全部会话（子 Agent 随父会话删，10 分钟内活跃的不删） |
 | WorkBuddy | `workbuddy.db.sessions` ∪ 会话 jsonl | 卫星孤儿、索引孤儿条目、无主临时工作目录 | **WorkBuddy** | ❌ |
 | Cursor | `state.vscdb` 的 `composerHeaders` ∪ CLI chats | `cursorDiskKV` 白名单前缀孤儿键、搜索索引行、agent-transcripts | **Cursor**（仅 IDE 库） | ✅ 全部会话：界面会话、已归档会话和已归档草稿（Cursor 界面只能归档、删不掉，已归档列表里也看不到草稿；需先退出 Cursor，数据库行硬删，子 Agent 随父会话删）+ `cursor-agent` 命令行会话；10 分钟内活跃的不删 |
 | 豆包 / Grok Bot ☁️ | 无（会话在云端） | 本地工作目录 / 日志 / 缓存 | **对应 App** | ❌ |
+| T3 Code | `statev2.sqlite` 的 `orchestration_v2_projection_threads`（`deleted_at IS NULL`） | 已删会话墓碑 / 运行时表行、内置 `antigravity-acp` 孤儿文件、孤儿 provider 日志 / 附件、已轮转全局 trace 日志 | **T3 Code** | ❌ |
 
 - **存活数拆分**：collector 返回 `live_breakdown`，页面显示如「存活 10 个（App 2 · 命令行任务 8）」。Codex 按
-  App / 终端 / 命令行任务 / 其他 / 已归档；Claude 按桌面 / btw 旁支 / 命令行 / 已归档；Antigravity 按主会话 / 子 Agent；Cursor 按 IDE / 子 Agent / 已归档 / 已归档草稿 / 命令行（`cursor-agent`），空白窗口的草稿占位 `empty-state-draft` 不计数。
+  App / 终端 / 命令行任务 / 其他 / 已归档；Claude 按桌面 / btw 旁支 / 命令行 / 已归档；Antigravity 按主会话 / 子 Agent；Cursor 按 IDE / 子 Agent / 已归档 / 已归档草稿 / 命令行（`cursor-agent`），空白窗口的草稿占位 `empty-state-draft` 不计数；T3 Code 按原生会话 / 导入会话 / 已归档。
   界面里看到的会话数和「存活」对不上是正常的：存活数按本地索引 / 数据库行算，界面会按工作区筛、也不列没发过消息的会话。
 - **宿主识别**：沿进程祖先链找，命令行带 App 路径片段（`host_markers`）或 argv[0] 是裸程序名（`host_commands`，如经 PATH 启动的 `claude --resume`）都算命中，离自己最近的优先。
 - **宿主永不被关闭**：在 ChatGPT / Antigravity / WorkBuddy 等 App 里运行时，那个 Agent 的清理会被拒绝，
@@ -118,7 +119,7 @@ disown
 页面上：
 - 每个 Agent 一个分区：真实图标、存活会话数、残留按类别折叠、「清理全部残留」。
 - App 运行中时显示提示条和「关闭并清理」；存活记录读不出时显示原因（存活数下降不再拦截，也不需要确认）。
-- Claude Code / Codex / Antigravity CLI / Cursor / Antigravity 分区底部有可删会话列表（Antigravity 列出全部存活会话，标题标明「子 Agent / 仅数据库 / 空会话」，并显示步数和创建来源；Cursor 含已归档草稿），可逐个删除，也可点标题行的「全部删除」一键删掉该 Agent 列表里的全部会话（只删页面打开时已列出的；10 分钟内有更新的跳过，避免删到正在跑的会话；单条失败不影响其余，结果里报失败数）。要改 App 自己数据库 / 索引的会话（Cursor 界面会话、Antigravity 的全部会话）在 App 运行时会先问一句「退出并删除」，宿主 App 不会被关。
+- Claude Code / Codex / Antigravity CLI / ZCode / Cursor / Antigravity 分区底部有可删会话列表（Antigravity 列出全部存活会话，标题标明「子 Agent / 仅数据库 / 空会话」，并显示步数和创建来源；Cursor 含已归档草稿），可逐个删除，也可点标题行的「全部删除」一键删掉该 Agent 列表里的全部会话（只删页面打开时已列出的；10 分钟内有更新的跳过，避免删到正在跑的会话；单条失败不影响其余，结果里报失败数）。要改 App 自己数据库 / 索引的会话（Cursor 界面会话、Antigravity 的全部会话）在 App 运行时会先问一句「退出并删除」，宿主 App 不会被关。
 - 顶栏「全部清理」依次清理所有可清理的 Agent，需要退出 App 的会跳过。
 
 只读静态报告（分享 / 留存，无按钮）：
@@ -194,6 +195,7 @@ session-analyzer/
 │   ├── codex_state_db.py          # Codex 新侧栏状态库（.codex-global-state.sqlite）白名单解析 / 剪除
 │   ├── residue_antigravity.py     # Antigravity App 残留 + 存活会话列表与单会话删除
 │   ├── agents_agy_cli.py          # Antigravity CLI：扫描 + 残留 + 单会话删除
+│   ├── agents_t3code.py           # T3 Code：扫描 + 数据库墓碑 / 内置 Provider / 日志残留清理
 │   ├── residue_misc.py            # ZCode / WorkBuddy / Cursor / 豆包 / Grok Bot 残留
 │   ├── app_icons.py               # 从已安装 App 提取真实图标
 │   ├── scan.py                    # 只读扫描 → v2 JSON

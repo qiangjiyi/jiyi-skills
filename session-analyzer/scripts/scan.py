@@ -30,6 +30,7 @@ import agent_registry
 import agents_cloud
 import agents_agy_cli
 import agents_cursor
+import agents_t3code
 import agents_workbuddy
 import agyhub_summaries
 import codex_ui_state
@@ -44,6 +45,7 @@ AGENT_DATA_PREFIXES = (
     str(HOME / ".codex"),
     str(HOME / ".claude"),
     str(HOME / ".zcode"),
+    str(HOME / ".t3"),
     str(HOME / "Library"),
 )
 
@@ -982,6 +984,7 @@ SCANNERS = (
     ("cursor", lambda: agents_cursor.scan()),
     ("doubao", lambda: agents_cloud.scan("doubao")),
     ("grok", lambda: agents_cloud.scan("grok")),
+    ("t3code", lambda: agents_t3code.scan()),
 )
 
 

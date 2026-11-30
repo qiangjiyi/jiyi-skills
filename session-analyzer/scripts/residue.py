@@ -69,6 +69,7 @@ COLLECTORS: dict[str, tuple[str, str | None]] = {
     "cursor": ("residue_misc", "cursor"),
     "doubao": ("residue_misc", "doubao"),
     "grok": ("residue_misc", "grok"),
+    "t3code": ("agents_t3code", None),
 }
 
 # F7：只有这几类会话允许在网页上删除（codex 只开放 codex exec 命令行任务）

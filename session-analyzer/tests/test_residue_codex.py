@@ -664,14 +664,14 @@ class CliSessionTests(CodexFixture):
         self.assertEqual(result["failed"], [])
         self.assertFalse(self.gone_files[0].exists())
 
-    def test_default_trash_mode_and_merged_counts(self):
+    def test_default_rm_mode_and_merged_counts(self):
         expected = residue.make_result()
         expected.update(removed=["/fixture/removed"], trashed_bytes=123, hard_deleted=7,
                         cleaned=9, failed=[{"rid": "/fixture/path", "error": "OSError"}])
         with mock.patch.object(collector, "clean", return_value=expected) as clean:
             result = collector.delete_cli_session(GONE, home=self.home)
         entries, mode = clean.call_args.args
-        self.assertEqual(mode, "trash")
+        self.assertEqual(mode, "rm")
         self.assertTrue(entries)
         self.assertEqual({item["session_id"] for item in entries}, {GONE})
         self.assertEqual(result, {**expected, "hard_deleted": 15, "cleaned": 17})
@@ -688,7 +688,7 @@ class CliSessionTests(CodexFixture):
             moved[path] = destination
 
         with mock.patch.object(agent_delete, "move_to_trash", side_effect=move_to_trash):
-            result = collector.delete_cli_session(GONE, home=self.home)
+            result = collector.delete_cli_session(GONE, "trash", home=self.home)
         self.assertEqual(result["failed"], [])
         self.assertEqual(result["trashed_bytes"], sum(len(raw) for raw in files.values()))
         for path, raw in files.items():

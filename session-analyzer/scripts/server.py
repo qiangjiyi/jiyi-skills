@@ -466,7 +466,7 @@ def main():
 
     total = sum(a.get("session_count", 0) for a in DATA.get("agents", []))
     print("会话分析报告服务已启动：" + url)
-    print("共 %d 个会话，跨 %d 个 Agent。页面上可一键清理残留（文件默认移废纸篓）。" % (
+    print("共 %d 个会话，跨 %d 个 Agent。页面上可一键清理残留（直接删除，不进废纸篓）。" % (
         total, sum(1 for a in DATA.get("agents", []) if a.get("installed"))))
     print("用完按 Ctrl+C 停止服务（服务关掉后按钮即失效）")
     if tab_already_open(url):

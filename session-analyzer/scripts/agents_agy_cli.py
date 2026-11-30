@@ -142,7 +142,7 @@ def _require_inactive(root: Path, sid: str) -> None:
             pass
 
 
-def clean(residues: list[dict], mode: str = "trash") -> dict:
+def clean(residues: list[dict], mode: str = "rm") -> dict:
     _require_stopped(mode)
     result = residue.make_result()
     todo = [item for item in residues if not item.get("report_only")]
@@ -207,7 +207,7 @@ def _delete_rows(db: Path, sid: str, result: dict) -> None:
         con.close()
 
 
-def delete_cli_session(session_id: str, mode: str = "trash", *, home: Path | None = None) -> dict:
+def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None) -> dict:
     """重新读取索引验证主键；home 仅用于夹具注入，网页仍调用原来的两个参数。"""
     _require_stopped(mode)
     root = Path(home) / ".gemini/antigravity-cli" if home is not None else ROOT

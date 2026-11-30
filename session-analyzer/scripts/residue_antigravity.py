@@ -370,7 +370,7 @@ def _clean_orphans(items: list[dict], result: dict) -> None:
             result["failed"].extend({"rid": item["rid"], "error": type(exc).__name__} for item in entries)
 
 
-def clean(residues: list[dict], mode: str = "trash") -> dict:
+def clean(residues: list[dict], mode: str = "rm") -> dict:
     agent_registry.require_closed(KEY)
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")
@@ -420,7 +420,7 @@ def _require_inactive(root: Path, sids: set) -> None:
                 pass
 
 
-def delete_cli_session(session_id: str, mode: str = "trash", *, home: Path | None = None) -> dict:
+def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None) -> dict:
     """网页点名删除一个存活会话，子 Agent 随父会话一起删。
 
     App 运行时 hub 会把内存里的索引写回，所以必须先退出。顺序与 CLI 的单会话删除一致：

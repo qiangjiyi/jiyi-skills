@@ -803,7 +803,7 @@ def scan_zcode() -> dict:
         "installed": state_db.exists(),
         "note": (
             "ZCode 会话正文存于共享 SQLite（db.sqlite 与 tasks-index.sqlite），删除会话即硬删数据库行，"
-            "不可逆、不进废纸篓；卫星文件（artifacts/exec/image-cache/agents/rollout）默认移废纸篓。"
+            "不可逆；卫星文件（artifacts/exec/image-cache/agents/rollout）也直接删除，不进废纸篓。"
             "删除数据库行不会让 db.sqlite 文件本身缩小。最近 10 分钟内仍有活动的会话会被拒绝删除，"
             "以防删到正在运行的会话。"
         ),

@@ -6,7 +6,7 @@ description: >
   本 skill 自动探测本机装了哪些 Agent（Claude Code、Codex、Antigravity、Antigravity CLI、ZCode、
   WorkBuddy、Cursor、豆包、Grok Bot），只读扫描出「会话已删、数据还在」的残留（数据库行、日志、
   侧栏状态、卫星文件、输出目录、遗留文件、本地缓存），生成带真实 App 图标的网页报告，按 Agent
-  一键清理（文件进废纸篓，数据库行直接硬删不留备份；记忆文件永远保留）。Claude Code 命令行、
+  一键清理（文件和数据库行都直接删除，不进废纸篓、不留备份；记忆文件永远保留）。Claude Code 命令行、
   Codex 命令行任务、Antigravity CLI、Cursor、Antigravity App 的会话会在报告里逐条列出，可以在页面上
   点名删除。
   务必在以下场景使用：用户说"会话删了还有残留""删得不彻底""清理 AI 会话残留""Claude 删了的会话
@@ -65,8 +65,9 @@ description: >
 - **只清白名单。** 每个 collector 只处理确证的结构；结构未确证的（如 Antigravity 事件文件）
   标为「仅报告」，不清理；不认识的一律不碰。App 自己写的删除标记
   （Claude `deleted_<id>`、Codex `codex-writing-block-deleted-thread-v1:<id>`）永远保留。
-- **硬删不备份。** 文件 / 目录进废纸篓；数据库行、索引条目、JSON / SQLite 内的键直接硬删，不写
-  `.session-analyzer.bak`（吉义 2026-11-27 决定），页面红色标出「不可恢复」并二次确认。
+- **硬删不备份。** 文件 / 目录直接删除，不进废纸篓（吉义 2026-11-30 决定：经访达移废纸篓每个文件响一次，
+  批量清理时很吵）；数据库行、索引条目、JSON / SQLite 内的键同样直接硬删，不写
+  `.session-analyzer.bak`（吉义 2026-11-27 决定）。页面红色标出「不可恢复」并二次确认。
 - **运行门禁。** 需要退出的 App 仍在运行或读不到进程表时一律拒绝；「关闭并清理」只关该 Agent 的 App，
   Cursor 不强杀。
 - **Claude 配置清理 fail closed。** `cleanup_claude_config.py` 只以真实 Claude 会话（不含桌面版已删、
@@ -174,7 +175,7 @@ guard 拦截了哪些 Agent 及原因；需要退出哪些 App；宿主不合适
   算。列表里的「空会话」多半是 ACP 客户端（如 Paseo 的 Antigravity provider 后台探测模型）留下的 0 步会话，
   「仅数据库」是侧栏索引里已经没有、库里还留着的行；两类在界面里都看不到，只能在报告页删。删 App 会话要改
   侧栏索引和库，App 运行时会回写，所以必须先退出。
-- **Claude 已归档 btw 旁支**：主会话里点 btw 问完关掉，桌面版会把旁支标成已归档，但归档列表不显示旁支，App 里看不到也删不掉。所有引用索引都是「已归档 + `forkedFromSessionId`」的会话：父会话索引全不在了 → 残留（jsonl、卫星、`local_<id>.json` 一起进废纸篓）；父会话还在 → 列进「命令行会话」，标题带「已归档旁支 ·」，单独删除时连同桌面索引一起删。未归档的旁支、普通已归档会话都不动（App 归档列表里能看到）。
+- **Claude 已归档 btw 旁支**：主会话里点 btw 问完关掉，桌面版会把旁支标成已归档，但归档列表不显示旁支，App 里看不到也删不掉。所有引用索引都是「已归档 + `forkedFromSessionId`」的会话：父会话索引全不在了 → 残留（jsonl、卫星、`local_<id>.json` 一起删除）；父会话还在 → 列进「命令行会话」，标题带「已归档旁支 ·」，单独删除时连同桌面索引一起删。未归档的旁支、普通已归档会话都不动（App 归档列表里能看到）。
 - **Cursor 已归档会话在哪看**：Agents 窗口侧栏「Repositories」右边的筛选图标（Customize Sidebar）→ Filters → **Archived**，侧栏就只显示已归档的，条目上有「Unarchive」；筛选菜单里「Reset」恢复默认。经典 IDE 界面则在 Agent 历史列表底部折叠的「Archived (N)」。
 - **Claude 桌面版**：一个桌面会话续聊后可能对应多个命令行会话 id，目前按 `cliSessionId` 与
   `lastAssistantCliSessionId` 判活；如果出现其他引用字段，宁可漏报也不误删。
@@ -201,7 +202,7 @@ session-analyzer/
 │   ├── build_report.py            # 静态只读报告
 │   ├── close_agents.py            # 关闭需退出的 App（「关闭并清理」调用；也可命令行单独跑）
 │   ├── agyhub_summaries.py        # Antigravity 索引 proto 解析 / 剔除
-│   ├── agent_delete.py            # 底层删除原语（废纸篓、jsonl 重写、空目录收尾等）
+│   ├── agent_delete.py            # 底层删除原语（硬删、jsonl 重写、空目录收尾等）
 │   ├── agent_common.py            # 共用工具（体积、只读 SQLite、JSON 原子写）
 │   ├── agents_workbuddy.py / agents_cursor.py / agents_cloud.py   # 各 Agent 的扫描与删除原语
 │   └── codex_ui_state.py          # 旧版 Codex 侧栏 json 解析（遗留，兼容用）
@@ -212,6 +213,5 @@ session-analyzer/
 
 ## 依赖与运行前提
 
-- 纯 **Python 3 标准库**，零第三方依赖；macOS 自带 `osascript`（关 App、移废纸篓、提取图标）。首次移废纸篓
-  会弹访达自动化授权。
+- 纯 **Python 3 标准库**，零第三方依赖；macOS 自带 `osascript`（关 App、提取图标）。
 - Windows：未实测；图标提取在非 macOS 上直接返回空，页面显示名称首字。

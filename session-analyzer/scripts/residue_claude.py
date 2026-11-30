@@ -224,7 +224,7 @@ def collect(home: Path = residue.HOME) -> dict:
     return result
 
 
-def clean(residues: list[dict], mode: str = "trash") -> dict:
+def clean(residues: list[dict], mode: str = "rm") -> dict:
     result = residue.make_result()
     residue.clean_path_residues(residues, mode, result)
     agent_delete.prune_empty_dirs(
@@ -234,7 +234,7 @@ def clean(residues: list[dict], mode: str = "trash") -> dict:
     return result
 
 
-def delete_cli_session(session_id: str, mode: str = "trash") -> dict:
+def delete_cli_session(session_id: str, mode: str = "rm") -> dict:
     home = agent_delete.HOME
     current = collect(home)
     sessions = [session for session in current["cli_sessions"] if session["id"] == session_id]

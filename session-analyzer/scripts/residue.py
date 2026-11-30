@@ -30,7 +30,7 @@ residue 条目（make() 构造，字段固定）：
     category     见 CATEGORIES
     location     给人看的位置描述（路径，或「库名 › 表名」）
     size         字节数（行级残留给估算值，未知给 0）
-    reversible   True=文件进废纸篓；False=硬删（不备份，不可恢复）
+    reversible   True=文件 / 目录；False=数据库行、索引条目。默认两者都直接删除、不可恢复
     report_only  True=结构未确证，只报告不清理
     target       模块内部的执行描述。通用形态 {"kind": "path", "path": "<绝对路径>"}，
                  其余 kind 由各模块自定义；前端不读、不回传。
@@ -107,7 +107,7 @@ def make_result() -> dict:
     """clean() / delete_cli_session() 的返回结构。"""
     return {
         "cleaned": 0,          # 成功处理的残留条目数
-        "trashed_bytes": 0,    # 进废纸篓的字节数
+        "trashed_bytes": 0,    # 进废纸篓的字节数（仅 mode="trash"；默认硬删时为 0）
         "hard_deleted": 0,     # 硬删的行 / 条目数
         "removed": [],         # 被移走 / 删除的路径
         "failed": [],          # [{"rid": ..., "error": "<通用原因，不含敏感内容>"}]
@@ -149,13 +149,13 @@ def collect_agent(key: str, home: Path | None = None) -> dict:
     return mod.collect(sub, h) if sub else mod.collect(h)
 
 
-def clean_agent(key: str, residues: list[dict], mode: str = "trash") -> dict:
+def clean_agent(key: str, residues: list[dict], mode: str = "rm") -> dict:
     mod, sub = _module(key)
     todo = [r for r in residues if not r.get("report_only")]
     return mod.clean(sub, todo, mode) if sub else mod.clean(todo, mode)
 
 
-def delete_cli_session(key: str, session_id: str, mode: str = "trash") -> dict:
+def delete_cli_session(key: str, session_id: str, mode: str = "rm") -> dict:
     if key not in CLI_DELETABLE:
         raise ValueError("该 Agent 不支持在网页上删除会话")
     mod, sub = _module(key)

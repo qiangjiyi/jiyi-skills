@@ -343,7 +343,7 @@ function liveText(a){
 const CLI_LABELS = {
   codex: {title: "命令行任务（codex exec，App 侧栏里看不到）", note: "需先退出 ChatGPT。"},
   cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话、已归档会话和已归档草稿要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
-  antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：侧栏索引条目与数据库行直接硬删，会话文件移到废纸篓；子 Agent 随父会话一起删。"},
+  antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：会话文件、侧栏索引条目与数据库行都直接删除，不可恢复；子 Agent 随父会话一起删。"},
 };
 const CLI_DEFAULT = {title: "命令行会话（自带功能无法删除）", note: ""};
 
@@ -447,7 +447,7 @@ function residueRowHtml(r){
   if(r.report_only){
     mark = `<span class="badge report">仅报告</span>`;
   } else if(r.reversible){
-    mark = `<span class="mark soft" title="进废纸篓">🗑</span>`;
+    mark = `<span class="mark hard" title="直接删除，不可恢复">⚠</span>`;
   } else {
     mark = `<span class="mark hard" title="硬删，不可恢复">⚠</span>`;
   }
@@ -475,23 +475,23 @@ function groupResidues(residues){
 
 function buildCleanConfirmBody(a, closeApps){
   const items = cleanableResidues(a);
-  const trash = items.filter(r => r.reversible);
-  const hard = items.filter(r => !r.reversible);
+  const files = items.filter(r => r.reversible);
+  const rows = items.filter(r => !r.reversible);
   const lines = [];
   if(closeApps && isRunning(a)){
     lines.push(`将先退出 ${esc((a.running_apps || []).join("、"))}，再清理。`);
   }
-  if(trash.length){
-    lines.push(`• ${trash.length} 个文件/目录 → 移到废纸篓（可恢复）`);
+  if(files.length){
+    lines.push(`• <span class="warn">${files.length} 个文件/目录 → 直接删除，不进废纸篓</span>`);
   }
-  if(hard.length){
-    lines.push(`• <span class="warn">${hard.length} 条数据库/索引/日志行 → 硬删，不可恢复</span>`);
+  if(rows.length){
+    lines.push(`• <span class="warn">${rows.length} 条数据库/索引/日志行 → 直接删除</span>`);
   }
-  if(!trash.length && !hard.length){
+  if(!items.length){
     lines.push("当前快照没有可清理残留（服务端会实时重算）。");
   }
   lines.push(`存活会话 ${liveCount(a)} 个、记忆文件不受影响。`);
-  return {body: lines.join("\n"), hardCount: hard.length, trashCount: trash.length};
+  return {body: lines.join("\n"), hardCount: items.length};
 }
 
 async function confirmClean(a, closeApps){
@@ -505,8 +505,8 @@ async function confirmClean(a, closeApps){
   if(!ok1) return false;
   if(hardCount > 0){
     const ok2 = await modalConfirm({
-      title: "硬删不可恢复",
-      body: `<span class="warn">将永久删除 ${hardCount} 条数据库/索引/日志行</span>，删除后不可恢复。`,
+      title: "删除不可恢复",
+      body: `<span class="warn">将永久删除 ${hardCount} 项（文件和数据库/索引行）</span>，不进废纸篓，删除后不可恢复。`,
       confirmText: "我知道不可恢复",
       danger: true,
     });
@@ -888,7 +888,7 @@ async function doDeleteCli(agent, sessionId, closeApps){
     title: "删除该会话？",
     body: `${willClose ? `将先退出 ${esc((a.running_apps || []).join("、"))}，再删除。\n` : ""}` +
       `<span class="soft">${esc(label)}</span>\n<span class="id">${esc(shortId(sessionId))}</span>\n` +
-      `会话文件移到废纸篓；索引类条目直接硬删，不可恢复。${esc((CLI_LABELS[agent] || CLI_DEFAULT).note)}`,
+      `会话文件和索引类条目都直接删除，不进废纸篓，不可恢复。${esc((CLI_LABELS[agent] || CLI_DEFAULT).note)}`,
     confirmText: willClose ? "退出并删除" : "删除",
     danger: willClose || !!(a && a.hard_delete),
   }))) return;
@@ -926,7 +926,7 @@ async function doDeleteAllCli(agent){
   const lead = willClose ? `将先退出 ${(a.running_apps || []).join("、")}，再删除。\n` : "";
   if(!(await modalConfirm({
     title: `删除全部 ${cli.length} 个${labels.title.split("（")[0]}？`,
-    body: esc(`${lead}${a.name} 列表里的会话都会删掉：文件移到废纸篓，索引类条目直接硬删，不可恢复。\n10 分钟内有更新的会话会跳过（可能正在使用）。${labels.note}`),
+    body: esc(`${lead}${a.name} 列表里的会话都会删掉：文件和索引类条目都直接删除，不进废纸篓，不可恢复。\n10 分钟内有更新的会话会跳过（可能正在使用）。${labels.note}`),
     confirmText: willClose ? "退出并全部删除" : "全部删除",
     danger: true,
   }))) return;

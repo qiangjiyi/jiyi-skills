@@ -7,9 +7,10 @@ stays behaviorally equivalent to:
   - tools/antigravity-gc.sh
   - tools/claude-session-cleanup.sh
 
-The originals hard-`rm`; here filesystem artifacts default to Trash (reversible)
-via mode="trash". SQLite rows and jsonl index lines are inherently hard-removed
-(you cannot trash a DB row) — callers surface this in the UI.
+Filesystem artifacts are hard-removed by default (mode="rm"): moving many files to
+Trash through Finder plays the trash sound once per file. mode="trash" remains
+available but nothing in the skill uses it. SQLite rows and jsonl index lines are
+always hard-removed — callers surface this in the UI.
 
 All handlers are driven by explicit ids supplied by the server, which only
 accepts ids present in the read-only scan. Handlers never touch anything outside
@@ -204,7 +205,7 @@ def _claude_live_memory_dirs() -> set:
 
 def prune_claude_satellites(mode: str, removed: list) -> list:
     """清掉 session-env / file-history / tasks 里「对应会话已不在 projects」的卫星孤儿。
-    只动 uuid 形态的名字，删走废纸篓（可逆）；返回被清掉的 sid。"""
+    只动 uuid 形态的名字，按 mode 删除；返回被清掉的 sid。"""
     root = HOME / ".claude"
     if not (root / "projects").is_dir():
         return []
@@ -239,7 +240,7 @@ def prune_claude_session_state(mode: str, removed: list) -> list:
     """清掉 ~/.claude/sessions/<pid>.json 里「pid 进程已不存在、或 pid 被非 Claude 进程
     复用」的陈旧运行时状态文件——某个 Claude CLI 异常退出没清掉自己的状态文件时留下的残渣。
     活着的 claude 进程对应文件一律保留（含当前正在跑的会话自身）。无法查询进程名（非类
-    Unix 环境）时保守保留、绝不误删。删走废纸篓（可逆）；返回被清掉的 <pid>.json 文件名。"""
+    Unix 环境）时保守保留、绝不误删。按 mode 删除；返回被清掉的 <pid>.json 文件名。"""
     d = HOME / ".claude" / "sessions"
     if not d.is_dir():
         return []
@@ -703,7 +704,7 @@ def _zcode_satellite_paths(sid: str) -> list:
     ]
 
 
-def delete_zcode_sessions(ids: list, mode: str = "trash", now_ms: int | None = None) -> dict:
+def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None) -> dict:
     """Delete ZCode sessions + satellites + DB rows + task-index rows.
 
     ids 里两类条目（与 scan 的呈现一致）：
@@ -711,11 +712,11 @@ def delete_zcode_sessions(ids: list, mode: str = "trash", now_ms: int | None = N
     - "task:<workspace>|<task_id>"：纯任务索引残留（只删 tasks 行）
 
     删除语义：
-    - 文件（卫星目录 + rollout 日志）按 mode 走废纸篓/硬删；
+    - 文件（卫星目录 + rollout 日志）按 mode 删除（默认硬删）；
     - 数据库行（session 级联 message/part/session_entry/todo/usage 等、
       input_history、v2 tasks 索引行）天生硬删，不可逆——UI 已红色警示。
     - 子代理会话的 transcript 在父会话 agents/<父id>/ 下：删父会话时把
-      子代理会话行一并删除（children 展开），目录随父会话整体入废纸篓。
+      子代理会话行一并删除（children 展开），目录随父会话整体删除。
     - 最近 10 分钟内仍有更新的会话视为「正在运行」，直接拒绝删除。
     """
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)

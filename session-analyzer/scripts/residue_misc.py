@@ -397,7 +397,7 @@ def _cursor_cli_session(chat: Path, projects: Path) -> dict:
     }
 
 
-def delete_cli_session(key: str, session_id: str, mode: str = "trash", home: Path | None = None) -> dict:
+def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path | None = None) -> dict:
     if key != "cursor":
         raise ValueError("该 Agent 不支持在网页上删除会话")
     home = Path(home or residue.HOME).absolute()
@@ -545,7 +545,7 @@ def _prune(key: str, home: Path, mode: str, result: dict) -> None:
                                  keep_names={"memory"}, keep_paths=keep)
 
 
-def clean(key: str, residues: list[dict], mode: str = "trash") -> dict:
+def clean(key: str, residues: list[dict], mode: str = "rm") -> dict:
     if key not in KEYS:
         raise ValueError(f"未知 Agent：{key}")
     if mode not in ("trash", "rm"):

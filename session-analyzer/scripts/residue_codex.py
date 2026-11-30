@@ -280,7 +280,7 @@ def collect(home: Path = residue.HOME) -> dict:
     return result
 
 
-def delete_cli_session(session_id: str, mode: str = "trash", *, home: Path | None = None) -> dict:
+def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None) -> dict:
     agent_registry.require_closed(KEY)
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")
@@ -410,7 +410,7 @@ def _clean_index(path: Path, items: list[dict], root: Path, live: set[str], resu
         tmp.unlink(missing_ok=True)
 
 
-def clean(residues: list[dict], mode: str = "trash") -> dict:
+def clean(residues: list[dict], mode: str = "rm") -> dict:
     agent_registry.require_closed(KEY)
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")

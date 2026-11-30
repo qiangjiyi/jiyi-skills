@@ -341,7 +341,7 @@ function liveText(a){
 
 // 各 Agent 网页可删会话的分组名与删除提示
 const CLI_LABELS = {
-  codex: {title: "命令行任务（codex exec，App 侧栏里看不到）", note: "需先退出 ChatGPT。"},
+  codex: {title: "App 侧栏里看不到的会话（codex exec 命令行任务、外部客户端建的会话、侧栏不可见的 App 会话）", note: "需先退出 ChatGPT；数据库行与 rollout 等卫星文件直接删除，不可恢复，最近 10 分钟内有活动的会话会跳过。"},
   cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话、已归档会话和已归档草稿要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
   antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：会话文件、侧栏索引条目与数据库行都直接删除，不可恢复；子 Agent 随父会话一起删。"},
   zcode: {title: "存活会话（ZCode 本身不提供删除，可在这里删）", note: "不需要退出 ZCode；数据库行与卫星文件都直接删除，不可恢复，子 Agent 随父会话一起删，最近 10 分钟内有活动的会话会跳过。"},
@@ -350,7 +350,8 @@ const CLI_DEFAULT = {title: "命令行会话（自带功能无法删除）", not
 
 // 删这个会话要不要先退出 App（与服务端 _session_touches_app 同口径）
 function cliNeedsApp(agent, s){
-  return agent === "antigravity" || (agent === "cursor" && String((s && s.project_id) || "").startsWith("ide:"));
+  return agent === "antigravity" || (agent === "codex" && (s && s.project_id) === "app:hidden")
+    || (agent === "cursor" && String((s && s.project_id) || "").startsWith("ide:"));
 }
 
 // 会话行右侧的元信息：步数、创建来源只在 collector 给了才显示

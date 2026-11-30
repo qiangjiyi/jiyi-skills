@@ -86,6 +86,34 @@ def live_thread_ids(root: Path) -> set[str]:
         con.close()
 
 
+SIDEBAR_KEYS = ("thread-project-assignments", "projectless-thread-ids", "pinned-thread-ids")
+
+
+def sidebar_thread_ids(db_path: Path) -> set[str] | None:
+    """App 侧栏能列出的会话（分到项目、无项目列表、置顶）。
+
+    读不出、结构不认识或三个键都不在时返回 None，调用方按「全部可见」处理，宁可少列不误删。"""
+    con = agent_common.ro_connect(db_path)
+    if con is None:
+        return None
+    try:
+        ids, seen = set(), False
+        for _, key, raw in _settings(con):
+            if key not in SIDEBAR_KEYS:
+                continue
+            seen = True
+            value = json.loads(raw)
+            # 结构和已确证的不一致就整体放弃，避免把侧栏会话误判成不可见。
+            if not isinstance(value, dict if key == "thread-project-assignments" else list):
+                return None
+            ids |= {tid for tid in value if is_thread_id(tid)}
+        return ids if seen else None
+    except (sqlite3.Error, ValueError):
+        return None
+    finally:
+        con.close()
+
+
 def check_live(root: Path, expected: set[str]) -> None:
     try:
         current = live_thread_ids(root)

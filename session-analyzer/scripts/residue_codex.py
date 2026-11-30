@@ -35,6 +35,8 @@ _SHELL = re.compile(r"^(" + _UUID + r")\.\d+\.sh$")
 _LOCK = re.compile(r"^(" + _UUID + r")\.lock$")
 # clean 的输入必须来自同进程 collect；保留基准，拒绝扫描后已变化的存活集合。
 _snapshots: dict[str, set[str]] = {}
+# cli_sessions 里侧栏看不到的 App 会话用这个 project_id 标记，服务端和页面据此要求先退出 App。
+APP_HIDDEN = "app:hidden"
 
 
 def _safe_path(path: Path, root: Path) -> bool:
@@ -123,7 +125,7 @@ def _thread_rows(con, session_id: str | None = None) -> list[dict]:
     if not {"id", "source", "archived"} <= columns:
         return []
     fields = ("id", "source", "archived", "name", "title", "cwd", "rollout_path",
-              "updated_at_ms", "updated_at")
+              "updated_at_ms", "updated_at", "thread_source", "project_id")
     selected = [f'"{field}"' if field in columns else "NULL" for field in fields]
     query = "SELECT " + ", ".join(selected) + " FROM threads"
     args = ()
@@ -139,6 +141,12 @@ def _thread_mtime(row: dict) -> float:
     return row["updated_at"] or 0
 
 
+def _hidden_app(row: dict, sidebar: set[str] | None) -> bool:
+    """App 会话但侧栏列不出来：没分到项目、不在无项目列表、也没置顶。"""
+    return (sidebar is not None and row["source"] == "vscode" and row["archived"] == 0
+            and not row["project_id"] and row["id"] not in sidebar)
+
+
 def _live_details(root: Path, live: set[str]) -> tuple[list[dict], list[dict]]:
     con = agent_common.ro_connect(root / "state_5.sqlite")
     if con is None:
@@ -152,17 +160,25 @@ def _live_details(root: Path, live: set[str]) -> tuple[list[dict], list[dict]]:
     # 两次读取间发生变化时不拼接不同版本的存活统计。
     if {row["id"] for row in rows} != live:
         return [], []
-    counts = dict.fromkeys(("App", "终端", "命令行任务", "其他", "已归档"), 0)
+    sidebar = codex_state_db.sidebar_thread_ids(root / codex_state_db.STATE_NAME)
+    counts = dict.fromkeys(("App 侧栏", "外部客户端", "侧栏不可见", "终端", "命令行任务",
+                            "其他", "已归档"), 0)
     sessions = []
     for row in rows:
         label = "已归档" if row["archived"] == 1 else {
-            "exec": "命令行任务", "vscode": "App", "cli": "终端",
+            "exec": "命令行任务", "vscode": "App 侧栏", "cli": "终端",
         }.get(row["source"], "其他")
+        hidden = label == "App 侧栏" and _hidden_app(row, sidebar)
+        if hidden:
+            # thread_source 为空的是 Paseo 等 ACP 客户端经 app-server 建的会话。
+            label = "侧栏不可见" if row["thread_source"] else "外部客户端"
         counts[label] += 1
-        if row["source"] != "exec" or row["archived"] != 0:
+        if not hidden and (row["source"] != "exec" or row["archived"] != 0):
             continue
         title = row["name"] or row["title"] or ""
         title = title.splitlines()[0][:80] if title else ""
+        if hidden:
+            title = f"{label} · {title}"
         size = 0
         if row["rollout_path"]:
             path = Path(os.path.abspath(root / row["rollout_path"]))
@@ -173,7 +189,7 @@ def _live_details(root: Path, live: set[str]) -> tuple[list[dict], list[dict]]:
                 pass
         sessions.append({"id": row["id"], "title": title,
                          "cwd": row["cwd"], "mtime": _thread_mtime(row), "size": size,
-                         "project_id": None})
+                         "project_id": APP_HIDDEN if hidden else None})
     sessions.sort(key=lambda item: item["mtime"], reverse=True)
     return [{"label": label, "count": count} for label, count in counts.items() if count], sessions
 
@@ -301,9 +317,14 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
         try:
             con.execute("BEGIN IMMEDIATE")
             rows = _thread_rows(con, session_id)
-            if len(rows) != 1 or rows[0]["source"] != "exec" or rows[0]["archived"] != 0:
+            if sessions[0]["project_id"] == APP_HIDDEN:
+                sidebar = codex_state_db.sidebar_thread_ids(root / codex_state_db.STATE_NAME)
+                allowed = len(rows) == 1 and _hidden_app(rows[0], sidebar)
+            else:
+                allowed = len(rows) == 1 and rows[0]["source"] == "exec" and rows[0]["archived"] == 0
+            if not allowed:
                 raise ValueError("会话不在当前可删除集合中")
-            # 命令行任务可能在扫描后恢复活动，持有写锁后再核对一次。
+            # 会话可能在扫描后恢复活动，持有写锁后再核对一次。
             if _thread_mtime(rows[0]) >= time.time() - 10 * 60:
                 raise ValueError("会话 10 分钟内仍有活动")
             count = 0

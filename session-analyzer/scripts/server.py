@@ -249,9 +249,12 @@ def handle_clean(req):
 def _session_touches_app(key, session):
     """删这个会话会不会改 App 自己的数据库 / 索引（App 运行中会回写）。
 
-    Cursor 只有界面会话要退出；Antigravity 的 hub 运行中会把内存里的索引写回，所有会话都要退出。"""
+    Cursor 只有界面会话要退出；Codex 是侧栏看不到的 App 会话要退出；
+    Antigravity 的 hub 运行中会把内存里的索引写回，所有会话都要退出。"""
     if key == "antigravity":
         return True
+    if key == "codex":
+        return session.get("project_id") == "app:hidden"
     return key == "cursor" and str(session.get("project_id", "")).startswith("ide:")
 
 

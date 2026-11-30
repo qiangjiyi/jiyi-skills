@@ -287,6 +287,16 @@ class ServerV2Test(unittest.TestCase):
         self.assertEqual((status, body["deleted"], body["skipped_need_close"]), (200, 1, 0))
         self.close.assert_not_called()
 
+    def test_codex_hidden_app_session_needs_closed_app_but_exec_does_not(self):
+        self.running.return_value = ["ChatGPT"]
+        self.assertTrue(server._needs_close("codex", {"project_id": "app:hidden"}))
+        self.assertFalse(server._needs_close("codex", {"project_id": None}))
+        self.data["agents"][0]["cli_sessions"] = [{"id": "allowed", "project_id": "app:hidden"}]
+        self.collected["cli_sessions"] = [{"id": "allowed", "project_id": "app:hidden", "mtime": 0}]
+        status, body = self.post("/delete", agent="codex", session_id="allowed")
+        self.assertEqual((status, body["status"]), (409, "need_close"))
+        self.delete.assert_not_called()
+
     def test_delete_all_only_snapshot_ids_and_skips_recent(self):
         now = server.time.time()
         self.collected["cli_sessions"] = [

@@ -555,7 +555,7 @@ class CliSessionTests(CodexFixture):
         before = self.all_bytes()
         current = collector.collect(self.home)
         self.assertEqual(current["live_breakdown"], [
-            {"label": "App", "count": 1}, {"label": "终端", "count": 1},
+            {"label": "App 侧栏", "count": 1}, {"label": "终端", "count": 1},
             {"label": "命令行任务", "count": 1}, {"label": "其他", "count": 2},
             {"label": "已归档", "count": 2},
         ])
@@ -571,7 +571,7 @@ class CliSessionTests(CodexFixture):
         self.add_thread(CLOUD, name=None, title=None)
         current = collector.collect(self.home)
         self.assertEqual(current["live_breakdown"], [
-            {"label": "App", "count": 1}, {"label": "命令行任务", "count": 4}])
+            {"label": "App 侧栏", "count": 1}, {"label": "命令行任务", "count": 4}])
         sessions = current["cli_sessions"]
         self.assertEqual([item["id"] for item in sessions], [OTHER, GONE, CLOUD, CATALOG])
         self.assertEqual(sessions[0]["title"], ("标题" * 50)[:80])
@@ -584,6 +584,62 @@ class CliSessionTests(CodexFixture):
         self.sql("state_5.sqlite", "ALTER TABLE threads DROP COLUMN updated_at_ms")
         sessions = {item["id"]: item for item in collector.collect(self.home)["cli_sessions"]}
         self.assertEqual(sessions[GONE]["mtime"], 1700000000)
+
+    def add_hidden_columns(self):
+        for column in ("thread_source TEXT", "project_id TEXT"):
+            self.sql("state_5.sqlite", f"ALTER TABLE threads ADD COLUMN {column}")
+
+    def test_hidden_app_sessions_split_and_listed(self):
+        self.add_hidden_columns()
+        self.add_thread(OTHER, source="vscode", thread_source=None, name=None, title="<paseo-system>")
+        self.add_thread(CATALOG, source="vscode", thread_source="user", name=None, title="无项目")
+        self.add_thread(CLOUD, source="vscode", thread_source="user", project_id="p1")
+        before = self.all_bytes()
+        current = collector.collect(self.home)
+        self.assertEqual(current["live_breakdown"], [
+            {"label": "App 侧栏", "count": 2}, {"label": "外部客户端", "count": 1},
+            {"label": "侧栏不可见", "count": 1}, {"label": "命令行任务", "count": 1}])
+        sessions = {item["id"]: item for item in current["cli_sessions"]}
+        self.assertEqual(set(sessions), {GONE, OTHER, CATALOG})
+        self.assertEqual(sessions[OTHER]["title"], "外部客户端 · <paseo-system>")
+        self.assertEqual(sessions[CATALOG]["title"], "侧栏不可见 · 无项目")
+        self.assertEqual(sessions[OTHER]["project_id"], collector.APP_HIDDEN)
+        self.assertIsNone(sessions[GONE]["project_id"])
+        self.assertEqual(self.all_bytes(), before)
+
+    def test_unreadable_sidebar_treats_app_sessions_as_visible(self):
+        self.add_hidden_columns()
+        self.add_thread(OTHER, source="vscode")
+        for key in state.SIDEBAR_KEYS:
+            self.sql(state.STATE_NAME, "DELETE FROM settings WHERE key = ?", (key,))
+        current = collector.collect(self.home)
+        self.assertEqual([item["id"] for item in current["cli_sessions"]], [GONE])
+        self.assertEqual(current["live_breakdown"][0], {"label": "App 侧栏", "count": 2})
+        self.setting("projectless-thread-ids", {"bad": "shape"})
+        self.assertEqual([item["id"] for item in collector.collect(self.home)["cli_sessions"]], [GONE])
+
+    def test_delete_hidden_app_session_and_recheck_sidebar(self):
+        self.add_hidden_columns()
+        self.add_thread(OTHER, source="vscode")
+        original = collector.collect
+
+        def assign_after_scan(home):
+            current = original(home)
+            self.sql(state.STATE_NAME, "UPDATE settings SET value = ? WHERE key = 'pinned-thread-ids'",
+                     (state.dumps([LIVE, OTHER]),))
+            return current
+
+        with mock.patch.object(collector, "collect", side_effect=assign_after_scan):
+            with self.assertRaisesRegex(ValueError, "可删除集合"):
+                collector.delete_cli_session(OTHER, "rm", home=self.home)
+        self.sql(state.STATE_NAME, "UPDATE settings SET value = ? WHERE key = 'pinned-thread-ids'",
+                 (state.dumps([LIVE]),))
+        result = collector.delete_cli_session(OTHER, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(self.sql("state_5.sqlite", "SELECT id FROM threads WHERE id = ?", (OTHER,)), [])
+        self.assertEqual(len(self.sql("state_5.sqlite", "SELECT id FROM threads WHERE id = ?", (LIVE,))), 1)
+        with self.assertRaisesRegex(ValueError, "可删除集合"):
+            collector.delete_cli_session(LIVE, "rm", home=self.home)
 
     def test_rollout_size_only_regular_files_inside_root(self):
         outside = self.home / "outside.jsonl"

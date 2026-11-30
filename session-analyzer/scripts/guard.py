@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""存活集合异常即停（需求 F4）。
+"""存活集合读不出即停（需求 F4；存活数下降不再拦截）。
 
 记录每个 Agent 上一次「通过检查」时的存活会话数，存到
-~/.cache/session-analyzer/live_counts.json（0600）。不通过时不更新基线，
-直到用户在网页上确认（ack）这些会话确实是自己删的。
+~/.cache/session-analyzer/live_counts.json（0600）。
 
 规则：
 - read_ok=False                          → 拦截：存活集合读不到
-- 上次 > 0 且本次 == 0                    → 拦截：存活会话归零
-- 下降超过 50% 且下降绝对值超过 10        → 拦截：存活会话骤降
+- 存活数下降或归零                        → 通过：默认是用户自己在 App 里删的，不需要手动确认
 - 首次运行（无基线）                      → 通过
+
+只有「读不到」才拦：这种情况分不清「会话被删」和「数据搬了地方」，放行会把该 Agent
+全部会话文件都当成残留。
 """
 from __future__ import annotations
 
@@ -19,8 +20,6 @@ import tempfile
 from pathlib import Path
 
 DEFAULT_STORE = Path.home() / ".cache" / "session-analyzer" / "live_counts.json"
-DROP_RATIO = 0.5
-DROP_ABS = 10
 
 
 def _load(store: Path) -> dict:
@@ -48,15 +47,11 @@ def check(key: str, count: int, read_ok: bool, store: Path = DEFAULT_STORE) -> d
     result = {"ok": True, "reason": None, "previous_count": prev}
     if not read_ok:
         result.update(ok=False, reason="读不到存活会话记录（数据库被锁或结构不认识），已停止清理")
-    elif isinstance(prev, int) and prev > 0 and count == 0:
-        result.update(ok=False, reason=f"存活会话从 {prev} 个变成 0 个，可能是 App 升级导致读不到数据，已停止清理")
-    elif isinstance(prev, int) and prev - count > DROP_ABS and count < prev * (1 - DROP_RATIO):
-        result.update(ok=False, reason=f"存活会话从 {prev} 个骤降到 {count} 个，已停止清理；如确实是你删的，请点「我确认」")
     return result
 
 
 def record(key: str, count: int, store: Path = DEFAULT_STORE) -> None:
-    """检查通过后（或用户确认后）更新基线。"""
+    """清理通过或网页删除会话后更新基线。"""
     data = _load(store)
     data[key] = int(count)
     _save(store, data)

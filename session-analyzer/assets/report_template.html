@@ -342,9 +342,24 @@ function liveText(a){
 // 各 Agent 网页可删会话的分组名与删除提示
 const CLI_LABELS = {
   codex: {title: "命令行任务（codex exec，App 侧栏里看不到）", note: "需先退出 ChatGPT。"},
-  cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话和已归档会话要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
+  cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话、已归档会话和已归档草稿要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
+  antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：侧栏索引条目与数据库行直接硬删，会话文件移到废纸篓；子 Agent 随父会话一起删。"},
 };
 const CLI_DEFAULT = {title: "命令行会话（自带功能无法删除）", note: ""};
+
+// 删这个会话要不要先退出 App（与服务端 _session_touches_app 同口径）
+function cliNeedsApp(agent, s){
+  return agent === "antigravity" || (agent === "cursor" && String((s && s.project_id) || "").startsWith("ide:"));
+}
+
+// 会话行右侧的元信息：步数、创建来源只在 collector 给了才显示
+function cliMetaText(s){
+  const parts = [];
+  if(s.steps !== undefined && s.steps !== null) parts.push(`${Number(s.steps) || 0} 步`);
+  if(s.source) parts.push(`${s.source} 创建`);
+  parts.push(fdate(s.mtime) || "时间未知", fmt(s.size || 0));
+  return parts.join(" · ");
+}
 
 function totalsStats(){
   const list = installed();
@@ -491,7 +506,7 @@ async function confirmClean(a, closeApps){
   if(hardCount > 0){
     const ok2 = await modalConfirm({
       title: "硬删不可恢复",
-      body: `<span class="warn">将永久删除 ${hardCount} 条数据库/索引/日志行</span>。\n请确认这些残留对应的会话是你自己删掉的。`,
+      body: `<span class="warn">将永久删除 ${hardCount} 条数据库/索引/日志行</span>，删除后不可恢复。`,
       confirmText: "我知道不可恢复",
       danger: true,
     });
@@ -627,14 +642,10 @@ function buildAgentSection(a, resultMsg, resultErr){
     sec.appendChild(el(`<div class="note run"><span class="txt">无法读取进程列表，${esc(a.name)} 的清理会被保守拒绝。请确认相关 App 已退出后重新扫描。</span></div>`));
   }
 
-  // guard 异常
+  // guard 异常：现在只剩「存活记录读不出」一种；存活数下降默认是用户自己删的，不拦也不问
   if(a.guard && a.guard.ok === false){
-    const reason = a.guard.reason || "存活集合异常，已停止清理";
-    let btn = "";
-    if(canWrite){
-      btn = `<button class="btn sm" data-act="ack">我确认这些会话是我删的</button>`;
-    }
-    sec.appendChild(el(`<div class="note guard"><span class="txt">${esc(reason)}</span>${btn}</div>`));
+    const reason = a.guard.reason || "存活会话记录读不到，已停止清理";
+    sec.appendChild(el(`<div class="note guard"><span class="txt">${esc(reason)}</span></div>`));
   }
 
   // 记忆保护
@@ -693,7 +704,7 @@ function buildAgentSection(a, resultMsg, resultErr){
         <div class="rtitle"><span class="id">${esc(shortId(s.id))}</span>
           <span class="name">${esc(s.title || "（标题未知）")}</span></div>
         <div class="rloc">${esc(s.cwd || "")}</div>
-        <div class="rmeta">${esc(fdate(s.mtime))} · ${esc(fmt(s.size || 0))}${delBtn}</div>
+        <div class="rmeta">${esc(cliMetaText(s))}${delBtn}</div>
       </div>`);
       det.appendChild(row);
     });
@@ -709,10 +720,6 @@ function buildAgentSection(a, resultMsg, resultErr){
     const closeBtn = sec.querySelector('[data-act="close-clean"]');
     if(closeBtn){
       closeBtn.addEventListener("click", () => doClean(a.key, true));
-    }
-    const ackBtn = sec.querySelector('[data-act="ack"]');
-    if(ackBtn){
-      ackBtn.addEventListener("click", () => doAck(a.key));
     }
     const delAllBtn = sec.querySelector('[data-act="cli-del-all"]');
     if(delAllBtn){
@@ -871,45 +878,24 @@ async function doCleanAll(){
   }
 }
 
-async function doAck(key){
-  if(!canWrite) return;
-  const a = agentOf(key);
-  if(!a) return;
-  if(!(await modalConfirm({
-    title: "确认存活集合变化？",
-    body: esc(`请确认 ${a.name} 里减少的会话是你自己删掉的。\n确认后将更新护栏基线，并允许后续清理。`),
-    confirmText: "我确认这些会话是我删的",
-    danger: false,
-  }))) return;
-  setSectionLoading(key, true);
-  try{
-    const j = await apiPost(CFG.endpoints.ack, {agent: key});
-    if(j.agent_state) applyAgentState(key, j.agent_state);
-    toast("已确认，护栏基线已更新");
-    renderTotals();
-    renderTopActions();
-    refreshAgentSection(key, "护栏已确认，可以继续清理");
-  }catch(e){
-    setSectionLoading(key, false);
-    toast("确认失败：" + (e.message || e), true);
-    refreshAgentSection(key, "确认失败：" + (e.message || e), true);
-  }
-}
-
-async function doDeleteCli(agent, sessionId){
+async function doDeleteCli(agent, sessionId, closeApps){
   if(!canWrite) return;
   const a = agentOf(agent);
   const s = (a.cli_sessions || []).find(x => x.id === sessionId);
   const label = (s && s.title) || sessionId;
+  const willClose = !!closeApps && isRunning(a);
   if(!(await modalConfirm({
-    title: "删除该命令行会话？",
-    body: `<span class="soft">${esc(label)}</span>\n<span class="id">${esc(shortId(sessionId))}</span>\n将移到废纸篓；索引类条目直接硬删，不可恢复。${esc((CLI_LABELS[agent] || CLI_DEFAULT).note)}`,
-    confirmText: "删除",
-    danger: !!(a && a.hard_delete),
+    title: "删除该会话？",
+    body: `${willClose ? `将先退出 ${esc((a.running_apps || []).join("、"))}，再删除。\n` : ""}` +
+      `<span class="soft">${esc(label)}</span>\n<span class="id">${esc(shortId(sessionId))}</span>\n` +
+      `会话文件移到废纸篓；索引类条目直接硬删，不可恢复。${esc((CLI_LABELS[agent] || CLI_DEFAULT).note)}`,
+    confirmText: willClose ? "退出并删除" : "删除",
+    danger: willClose || !!(a && a.hard_delete),
   }))) return;
   setSectionLoading(agent, true);
   try{
-    const j = await apiPost(CFG.endpoints.delete, {agent, session_id: sessionId});
+    const j = await apiPost(CFG.endpoints.delete, {agent, session_id: sessionId, close_apps: !!closeApps});
+    if(closeApps) a.running_apps = [];
     if(j.agent_state) applyAgentState(agent, j.agent_state);
     const msg = formatCleanResult(j.result) || "已删除";
     toast(msg);
@@ -917,6 +903,12 @@ async function doDeleteCli(agent, sessionId){
     renderTopActions();
     refreshAgentSection(agent, msg);
   }catch(e){
+    // App 还开着：问一次要不要替用户退出后再删；用户取消就停在原处
+    if(!closeApps && e.payload && e.payload.status === "need_close"){
+      setSectionLoading(agent, false);
+      if(e.payload.need_close) a.running_apps = e.payload.need_close.slice();
+      return doDeleteCli(agent, sessionId, true);
+    }
     setSectionLoading(agent, false);
     toast("删除失败：" + (e.message || e), true);
     refreshAgentSection(agent, "删除失败：" + (e.message || e), true);
@@ -929,18 +921,22 @@ async function doDeleteAllCli(agent){
   const cli = (a && a.cli_sessions) || [];
   if(!cli.length) return;
   const labels = CLI_LABELS[agent] || CLI_DEFAULT;
+  // 列表里确实有「要退出 App 才能删」的会话、且 App 正开着（宿主除外）时，才替用户退出
+  const willClose = isRunning(a) && !isHostAgent(a) && cli.some(s => cliNeedsApp(agent, s));
+  const lead = willClose ? `将先退出 ${(a.running_apps || []).join("、")}，再删除。\n` : "";
   if(!(await modalConfirm({
     title: `删除全部 ${cli.length} 个${labels.title.split("（")[0]}？`,
-    body: esc(`${a.name} 的这些会话都会删掉：文件移到废纸篓，索引类条目直接硬删，不可恢复。\n10 分钟内有更新的会话会跳过（可能正在使用）。${labels.note}`),
-    confirmText: "全部删除",
+    body: esc(`${lead}${a.name} 列表里的会话都会删掉：文件移到废纸篓，索引类条目直接硬删，不可恢复。\n10 分钟内有更新的会话会跳过（可能正在使用）。${labels.note}`),
+    confirmText: willClose ? "退出并全部删除" : "全部删除",
     danger: true,
   }))) return;
   setSectionLoading(agent, true);
   try{
     let j;
     // 部分失败时服务端仍返回已删数和最新状态，照样展示
-    try{ j = await apiPost(CFG.endpoints.delete_all, {agent}); }
+    try{ j = await apiPost(CFG.endpoints.delete_all, {agent, close_apps: willClose}); }
     catch(e){ if(e.payload && e.payload.result) j = e.payload; else throw e; }
+    if(willClose) a.running_apps = [];
     if(j.agent_state) applyAgentState(agent, j.agent_state);
     let msg = `删除 ${j.deleted || 0} 个会话，` + formatCleanResult(j.result);
     if(j.skipped_active) msg += `；跳过 ${j.skipped_active} 个近期活跃的`;

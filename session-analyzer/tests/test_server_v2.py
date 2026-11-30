@@ -221,8 +221,13 @@ class ServerV2Test(unittest.TestCase):
         self.assertEqual(self.post("/delete", agent="claude", session_id="allowed")[0], 403)
         self.delete.assert_not_called()
 
-    def test_delete_both_cli_agents_and_preserve_startup_snapshot(self):
-        self.data["agents"].append({"key": "cursor", "installed": True, "cli_sessions": [{"id": "allowed"}]})
+    def add_agent(self, key, sessions=None):
+        self.data["agents"].append({"key": key, "installed": True,
+                                    "cli_sessions": sessions or [{"id": "allowed"}]})
+
+    def test_delete_all_cli_agents_and_preserve_startup_snapshot(self):
+        self.add_agent("cursor")
+        self.add_agent("antigravity")
         original = copy.deepcopy(self.data)
         for key in residue.CLI_DELETABLE:
             status, body = self.post("/delete", agent=key, session_id="allowed", mode="rm")
@@ -232,6 +237,53 @@ class ServerV2Test(unittest.TestCase):
             self.delete.assert_called_with(key, "allowed")
             self.record.assert_called_with(key, self.collected["live_count"])
         self.assertEqual(original, self.data)
+
+    def test_antigravity_delete_needs_closed_app_unless_close_requested(self):
+        self.add_agent("antigravity")
+        # 第一次问「要不要退出」读了两次运行状态（判定 + 回填 need_close）
+        self.running.side_effect = [["Antigravity"], ["Antigravity"]]
+        status, body = self.post("/delete", agent="antigravity", session_id="allowed")
+        self.assertEqual((status, body["status"], body["need_close"]), (409, "need_close", ["Antigravity"]))
+        self.assertIn("退出 Antigravity", body["error"])
+        self.delete.assert_not_called()
+        self.close.assert_not_called()
+        # 带上 close_apps：判定 → 退出前 → 退出后，共读三次运行状态
+        self.running.side_effect = [["Antigravity"], ["Antigravity"], []]
+        status, body = self.post("/delete", agent="antigravity", session_id="allowed", close_apps=True)
+        self.assertEqual(status, 200)
+        self.close.assert_called_once_with(agent_registry.BY_KEY["antigravity"].apps[0])
+        self.delete.assert_called_once_with("antigravity", "allowed")
+
+    def test_session_delete_never_closes_host_or_failed_app(self):
+        self.add_agent("antigravity")
+        self.running.return_value = ["Antigravity"]
+        self.host.return_value = {"key": "antigravity"}
+        status, _ = self.post("/delete", agent="antigravity", session_id="allowed", close_apps=True)
+        self.assertEqual(status, 409)
+        self.close.assert_not_called()
+        self.host.return_value = {"key": "zcode"}
+        self.close.return_value = "failed"
+        status, body = self.post("/delete", agent="antigravity", session_id="allowed", close_apps=True)
+        self.assertEqual(status, 409)
+        self.assertEqual(body["need_close"], ["Antigravity"])
+        self.delete.assert_not_called()
+
+    def test_delete_all_closes_app_only_for_app_backed_sessions(self):
+        self.add_agent("antigravity")
+        self.running.side_effect = lambda key: (["Antigravity"] if not self.close.called else []) \
+            if key == "antigravity" else ["Cursor"]
+        self.collected["cli_sessions"] = [{"id": "allowed", "mtime": 0}]
+        status, body = self.post("/delete-cli-all", agent="antigravity", close_apps=True)
+        self.assertEqual((status, body["deleted"]), (200, 1))
+        self.close.assert_called_once_with(agent_registry.BY_KEY["antigravity"].apps[0])
+        # Cursor 列表里只有命令行会话：即使带了 close_apps 也不去退出 App
+        self.close.reset_mock()
+        cli = [{"id": "cli1", "project_id": "cli:/w", "mtime": 0}]
+        self.add_agent("cursor", cli)
+        self.collected["cli_sessions"] = cli
+        status, body = self.post("/delete-cli-all", agent="cursor", close_apps=True)
+        self.assertEqual((status, body["deleted"], body["skipped_need_close"]), (200, 1, 0))
+        self.close.assert_not_called()
 
     def test_delete_all_only_snapshot_ids_and_skips_recent(self):
         now = server.time.time()

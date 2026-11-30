@@ -2,10 +2,12 @@
 """Antigravity App 残留；共享的白名单文件枚举也供 agy CLI 使用。"""
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 
 import agent_common as c
@@ -135,6 +137,80 @@ def _live_ids(root: Path) -> set[str]:
     return {sid for sid, _ in records} | {row["conversation_id"] for row in rows}
 
 
+def _epoch(value) -> int:
+    """数据库时间列可能是 ISO 字符串或秒 / 毫秒数值，统一成秒；零值与纪元前一律当 0。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        try:
+            number = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0
+    while number > 100_000_000_000:
+        number /= 1000
+    return int(number) if number > 0 else 0
+
+
+def _created(raw: bytes) -> int:
+    """侧栏索引条目的创建时间在 1.2.7.1；最后修改时间 1.2.3.1 对从未发过消息的会话不存在。"""
+    def sub(buf, fn):
+        return agyhub_summaries._sub(buf, fn) if isinstance(buf, (bytes, bytearray)) else None
+    seconds = sub(sub(sub(sub(raw, 1), 2), 7), 1)
+    return seconds if isinstance(seconds, int) and seconds > 0 else 0
+
+
+def _row_workspace(row: dict | None) -> str:
+    try:
+        uris = json.loads((row or {}).get("workspace_uris") or "[]")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(uris, list) or not uris or not isinstance(uris[0], str):
+        return ""
+    return agyhub_summaries._decode_workspace(uris[0]) or ""
+
+
+def _live_sessions(records: list, rows: list[dict], files: dict[str, list[Path]],
+                   own: set[str]) -> list[dict]:
+    """存活会话逐条列出供网页展示与点名删除；空会话、仅数据库行、子 Agent 都在标题里标明。"""
+    by_id = {row["conversation_id"]: row for row in rows}
+    raws = dict(records)
+    out = []
+    for sid in own:
+        row, raw = by_id.get(sid), raws.get(sid)
+        meta = (agyhub_summaries._entry_meta(agyhub_summaries._sub(raw, 1) or b"")
+                if raw is not None else {"title": None, "mtime": None, "workspace": None})
+        parent = (row or {}).get("parent_conversation_id")
+        steps = (row or {}).get("step_count")
+        created = _created(raw) if raw is not None else 0
+        title = (meta["title"] or (row or {}).get("title")
+                 or c.snippet_from_text((row or {}).get("preview") or "") or "(无标题会话)")
+        if parent:
+            prefix = "子 Agent · "
+        elif raw is None:
+            prefix = "仅数据库 · "
+        elif steps == 0:
+            prefix = "空会话 · "
+        else:
+            prefix = ""
+        ws = meta["workspace"] or _row_workspace(row)
+        out.append({
+            "id": sid,
+            "title": prefix + title,
+            "cwd": ws,
+            "mtime": meta["mtime"] or _epoch((row or {}).get("last_modified_time")) or created,
+            "size": (sum(c.dir_size(p) for p in files.get(sid, []))
+                     + (len(raw) if raw is not None else 0)
+                     + len((row or {}).get("raw_summary") or b"")),
+            "project_id": ws or "(no-workspace)",
+            "steps": steps,
+            "source": ("CLI/ACP" if "CLI" in str(row.get("source") or "") else "App") if row else "索引",
+            "created": created,
+        })
+    # 最近更新的在前；没有时间信息的（空会话）垫底
+    out.sort(key=lambda s: (s["mtime"] <= 0, -s["mtime"], s["title"]))
+    return out
+
+
 def _orphan_ids(rows: list[dict], live: set[str]) -> set[str]:
     parents = {}
     for row in rows:
@@ -183,6 +259,8 @@ def collect(home: Path = residue.HOME) -> dict:
     children = {row["conversation_id"] for row in rows if row.get("parent_conversation_id")} & own
     result["live_breakdown"] = [{"label": label, "count": count} for label, count in
                                 (("主会话", len(own - children)), ("子 Agent", len(children))) if count]
+    # 存活会话逐条交给网页展示与点名删除（界面里看不到的空会话、仅数据库行也如实列出）
+    result["cli_sessions"] = _live_sessions(records, rows, files, own)
     sizes = {}
     for sid, raw in records:
         sizes[sid] = sizes.get(sid, 0) + len(raw)
@@ -323,4 +401,97 @@ def clean(residues: list[dict], mode: str = "trash") -> dict:
     roots = {Path(item["target"]["root"]) for item in residues if not item.get("report_only")}
     for root in roots:
         _prune(KEY, root, mode, result)
+    return result
+
+
+def _require_inactive(root: Path, sids: set) -> None:
+    """会话文件 10 分钟内有更新就不删。App 虽已退出，仍按文件时间保守保护。"""
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    for sid in sorted(sids):
+        paths = [root / "conversations" / f"{sid}{suffix}" for suffix in CONVERSATION_SUFFIXES]
+        paths.append(root / "presence" / f"{sid}.lock")
+        for path in paths:
+            if not _plain_path(path, root):
+                raise ValueError("会话路径不可安全访问")
+            try:
+                if path.stat().st_mtime >= cutoff:
+                    raise ValueError("会话在 10 分钟内有更新，请稍后重试")
+            except FileNotFoundError:
+                pass
+
+
+def delete_cli_session(session_id: str, mode: str = "trash", *, home: Path | None = None) -> dict:
+    """网页点名删除一个存活会话，子 Agent 随父会话一起删。
+
+    App 运行时 hub 会把内存里的索引写回，所以必须先退出。顺序与 CLI 的单会话删除一致：
+    会话文件 → 数据库行 → 侧栏索引条目 → 布局键，前一步失败就不动后面的。"""
+    agent_registry.require_closed(KEY)
+    if mode not in ("trash", "rm"):
+        raise ValueError("未知清理模式")
+    base = Path(home) if home is not None else residue.HOME
+    root = base / ".gemini" / "antigravity"
+    state = collect(base)
+    if not state["read_ok"] or session_id not in {s["id"] for s in state["cli_sessions"]}:
+        raise ValueError("会话不在当前可删除集合中")
+    targets, todo = {session_id}, [session_id]
+    rows = _summary_rows(root)
+    while todo:
+        parent = todo.pop()
+        children = {row["conversation_id"] for row in rows
+                    if row.get("parent_conversation_id") == parent} - targets
+        targets |= children
+        todo.extend(sorted(children))
+    _require_inactive(root, targets)
+
+    result = residue.make_result()
+    files = _satellites(root)
+    items = [_path_residue(KEY, sid, p, root) for sid in sorted(targets) for p in files.get(sid, [])]
+    failures = len(result["failed"])
+    residue.clean_path_residues(items, mode, result)
+    if len(result["failed"]) > failures:
+        return result  # 文件未删完时保留存活索引，允许修复后重试
+
+    from agents_agy_cli import _delete_rows
+
+    db = root / "conversation_summaries.db"
+    try:
+        for sid in sorted(targets):
+            _delete_rows(db, sid, result)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result["failed"].append({"rid": str(db), "error": type(exc).__name__})
+        return result
+
+    pb = root / "agyhub_summaries_proto.pb"
+    try:
+        if pb.exists() or pb.is_symlink():
+            if not _plain_path(pb, root):
+                raise ValueError("索引路径不可读")
+            original = pb.read_bytes()
+            updated, removed = agyhub_summaries.validated_remove_entries(original, targets)
+            if removed:
+                if pb.read_bytes() != original:
+                    raise ValueError("会话索引已变化")
+                _write_bytes_atomic(pb, updated)
+                result["hard_deleted"] += len(removed)
+                result["cleaned"] += len(removed)
+    except (OSError, ValueError, IndexError) as exc:
+        result["failed"].append({"rid": str(pb), "error": type(exc).__name__})
+        return result
+
+    storage = base / "Library/Application Support/Antigravity/app_storage.json"
+    if storage.is_file() and _plain_path(storage, base):
+        try:
+            original = storage.read_text(encoding="utf-8")
+            obj = json.loads(original)
+            if isinstance(obj, dict):
+                keys = {LAYOUT_PREFIX + sid for sid in targets} & obj.keys()
+                if keys:
+                    for key in keys:
+                        del obj[key]
+                    c.write_json_atomic(storage, obj, like_text=original)
+                    result["hard_deleted"] += len(keys)
+                    result["cleaned"] += len(keys)
+        except (OSError, ValueError) as exc:
+            result["failed"].append({"rid": str(storage), "error": type(exc).__name__})
+    _prune(KEY, root, mode, result)
     return result

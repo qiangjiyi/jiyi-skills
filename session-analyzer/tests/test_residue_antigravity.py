@@ -213,6 +213,102 @@ class AppTests(Fixture):
         self.assertEqual(before, snapshot(self.home))
 
 
+    def test_live_sessions_flag_db_only_row(self):
+        state = app.collect(self.home)
+        listed = {s["id"]: s for s in state["cli_sessions"]}
+        # 库里有、侧栏索引里没有的行如实标出，界面里看不到的它也能在这里删
+        self.assertEqual(listed[A]["title"], "仅数据库 · targetneedle")
+        self.assertEqual((listed[A]["source"], listed[A]["project_id"]), ("App", "(no-workspace)"))
+        self.assertEqual((listed[B]["title"], listed[B]["source"]), ("title", "索引"))
+        self.assertEqual(state["live_count"], len(listed))
+
+
+class AppDeleteTests(Fixture):
+    """网页点名删除 Antigravity App 的存活会话。"""
+    agent_folder = "antigravity"
+
+    def setUp(self):
+        super().setUp()
+        self.pb = self.root / "agyhub_summaries_proto.pb"
+        self.storage = self.home / "Library/Application Support/Antigravity/app_storage.json"
+
+    def seed(self):
+        # A 主会话（索引 + 库 + 文件 + 布局键）；B 是 A 的子 Agent（只在库里，带文件）；C 无关的空会话
+        make_db(self.root, [(A, None), (B, None), (C, None)])
+        with closing(sqlite3.connect(self.root / "conversation_summaries.db")) as con, con:
+            for col in ("parent_conversation_id TEXT", "step_count INTEGER", "source TEXT"):
+                con.execute(f"ALTER TABLE conversation_summaries ADD COLUMN {col}")
+            con.executemany(
+                "UPDATE conversation_summaries SET parent_conversation_id=?, step_count=?, source=? "
+                "WHERE conversation_id=?",
+                [(None, 923, "", A), (A, 4, "", B), (None, 0, "CORTEX_TRAJECTORY_SOURCE_CLI", C)])
+        write(self.pb, index(A, C))
+        self.files = {sid: satellites(self.root, sid) for sid in (A, B, C)}
+        write(self.storage, json.dumps({app.LAYOUT_PREFIX + A: {}, app.LAYOUT_PREFIX + C: {}, "unrelated": 1}))
+
+    def assert_live(self, expected):
+        state = app.collect(self.home)
+        self.assertTrue(state["read_ok"])
+        self.assertEqual({s["id"] for s in state["cli_sessions"]}, expected)
+        self.assertEqual(state["live_count"], len(expected))
+        return state
+
+    def test_live_sessions_show_steps_source_and_flags(self):
+        self.seed()
+        listed = {s["id"]: s for s in self.assert_live({A, B, C})["cli_sessions"]}
+        self.assertEqual((listed[A]["steps"], listed[A]["source"]), (923, "App"))
+        # B 只在库里、不在索引里：标题取数据库预览
+        self.assertEqual(listed[B]["title"], "子 Agent · keepneedle")
+        self.assertEqual((listed[C]["steps"], listed[C]["source"]), (0, "CLI/ACP"))
+        self.assertEqual(listed[C]["title"], "空会话 · title")
+        self.assertEqual(listed[A]["size"], sum(c.dir_size(p) for p in self.files[A]) + len(index(A)))
+
+    def test_delete_removes_every_location_and_cascades_children(self):
+        self.seed()
+        result = app.delete_cli_session(A, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual({sid for sid, _ in proto.strict_records(self.pb.read_bytes())}, {C})
+        self.assertEqual({r["conversation_id"] for r in app._summary_rows(self.root)}, {C})
+        self.assertTrue(all(not p.exists() for p in self.files[A] + self.files[B]))
+        self.assertTrue(all(p.exists() for p in self.files[C]))
+        obj = json.loads(self.storage.read_text())
+        self.assertNotIn(app.LAYOUT_PREFIX + A, obj)
+        self.assertIn(app.LAYOUT_PREFIX + C, obj)
+        self.assertEqual(obj["unrelated"], 1)
+        # 删完没有留下孤儿：子 Agent 跟着父会话一起走
+        self.assertEqual(self.assert_live({C})["residues"], [])
+        self.assert_no_backups(result)
+
+    def test_delete_child_alone_keeps_parent(self):
+        self.seed()
+        result = app.delete_cli_session(B, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertEqual({r["conversation_id"] for r in app._summary_rows(self.root)}, {A, C})
+        self.assertTrue(all(not p.exists() for p in self.files[B]))
+        self.assertTrue(all(p.exists() for p in self.files[A] + self.files[C]))
+        self.assert_live({A, C})
+
+    def test_delete_requires_closed_app_known_id_and_mode(self):
+        self.seed()
+        before = snapshot(self.home)
+        with mock.patch.object(agent_registry, "require_closed", side_effect=ValueError("running")) as guard:
+            with self.assertRaises(ValueError):
+                app.delete_cli_session(A, "rm", home=self.home)
+        guard.assert_called_once_with("antigravity")
+        for sid, mode in ((D, "rm"), (A, "undo")):
+            with self.subTest(sid=sid, mode=mode), self.assertRaises(ValueError):
+                app.delete_cli_session(sid, mode, home=self.home)
+        self.assertEqual(before, snapshot(self.home))
+
+    def test_delete_refuses_recently_updated_files(self):
+        self.seed()
+        write(self.root / "conversations" / f"{A}.pb", age=0)
+        before = snapshot(self.home)
+        with self.assertRaises(ValueError):
+            app.delete_cli_session(A, "rm", home=self.home)
+        self.assertEqual(before, snapshot(self.home))
+
+
 class AppOrphanTests(Fixture):
     agent_folder = "antigravity"
 

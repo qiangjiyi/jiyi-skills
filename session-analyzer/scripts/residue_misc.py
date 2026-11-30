@@ -269,17 +269,23 @@ def _collect_cursor(home: Path) -> dict:
     headers = _rows(db, "composerHeaders", home, required=db.exists())
     live = {r["composerId"] for r in headers}
     # 计数只算真会话：空白窗口的草稿占位（composerId 如 empty-state-draft）不是会话，但仍在 live 里受保护
-    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "命令行": 0}
+    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "已归档草稿": 0, "命令行": 0}
     counted = set()
+    folders = agents_cursor._workspace_folders(paths["ws"])
     for r in headers:
         cid = r["composerId"]
         if not (isinstance(cid, str) and c.UUID_RE.fullmatch(cid)) or cid in counted:
             continue
         counted.add(cid)
-        label = "已归档" if r.get("isArchived") else "子 Agent" if r.get("isSubagent") else "IDE"
+        draft = bool(_header_value(r).get("isDraft"))
+        if r.get("isArchived"):
+            label = "已归档草稿" if draft else "已归档"
+        else:
+            label = "子 Agent" if r.get("isSubagent") else "IDE"
         counts[label] += 1
-        # Cursor 界面只能归档不能删，IDE 会话（含已归档）都交给页面删除；子 Agent 随父会话一起删
-        ide = _cursor_ide_session(r, paths["projects"])
+        # Cursor 界面只能归档不能删，IDE 会话（含已归档、已归档草稿）都交给页面删除；
+        # 子 Agent 随父会话一起删，未发送的新建草稿是界面上的「新对话」占位，不列
+        ide = _cursor_ide_session(r, paths["projects"], folders)
         if ide is not None:
             out["cli_sessions"].append(ide)
     chats, transcripts = [], []
@@ -335,27 +341,37 @@ def _collect_cursor(home: Path) -> dict:
     return out
 
 
-def _cursor_ide_session(row: dict, projects: Path) -> dict | None:
-    if row.get("isSubagent"):
-        return None
+def _header_value(row: dict) -> dict:
     try:
         value = json.loads(row.get("value") or "{}")
     except (json.JSONDecodeError, TypeError):
         value = {}
-    if not isinstance(value, dict) or value.get("isDraft"):
-        return None  # 未发送的新建草稿不是会话
+    return value if isinstance(value, dict) else {}
+
+
+def _cursor_ide_session(row: dict, projects: Path, folders: dict | None = None) -> dict | None:
+    value = _header_value(row)
+    archived, draft = bool(row.get("isArchived")), bool(value.get("isDraft"))
+    if row.get("isSubagent") or (draft and not archived):
+        return None  # 子 Agent 随父会话删除；未发送的新建草稿不是会话
     cid = row["composerId"]
     tdirs = agents_cursor._transcript_dirs(projects, cid)
     name = value.get("name") if isinstance(value.get("name"), str) else ""
-    title = name or (agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or "(无标题)"
+    title = name or (agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or ("(草稿)" if draft else "(无标题)")
     updated = row.get("lastUpdatedAt") or row.get("createdAt") or 0
+    wsid = row.get("workspaceId") or "empty-window"
+    if wsid == "empty-window":
+        cwd = "(无工作区窗口)"
+    else:
+        cwd = (folders or {}).get(wsid) or f"工作区 {wsid}"
+    prefix = "已归档草稿 · " if draft else "已归档 · " if archived else "界面 · "
     return {
         "id": cid,
-        "title": ("已归档 · " if row.get("isArchived") else "界面 · ") + title,
-        "cwd": "",
+        "title": prefix + title,
+        "cwd": cwd,
         "mtime": int(updated // 1000) if isinstance(updated, (int, float)) else 0,
         "size": sum(c.dir_size(d) for d in tdirs),
-        "project_id": f"ide:{row.get('workspaceId') or 'empty-window'}",
+        "project_id": f"ide:{wsid}",
     }
 
 

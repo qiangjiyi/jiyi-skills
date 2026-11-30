@@ -1,4 +1,4 @@
-"""guard.py：存活集合异常即停。"""
+"""guard.py：存活集合读不出即停；存活数下降默认是用户自己删的，不拦也不问。"""
 import sys
 import tempfile
 import unittest
@@ -22,16 +22,33 @@ class GuardTests(unittest.TestCase):
     def test_read_failure_blocks(self):
         self.assertFalse(guard.check("codex", 5, False, self.store)["ok"])
 
-    def test_drop_to_zero_blocks(self):
-        guard.record("codex", 3, self.store)
-        self.assertFalse(guard.check("codex", 0, True, self.store)["ok"])
+    def test_read_failure_blocks_even_with_baseline(self):
+        guard.record("codex", 5, self.store)
+        result = guard.check("codex", 5, False, self.store)
+        self.assertFalse(result["ok"])
+        self.assertIn("读不到", result["reason"])
 
-    def test_sharp_drop_blocks_small_drop_passes(self):
+    def test_drop_to_zero_passes_as_user_deleted(self):
+        guard.record("codex", 3, self.store)
+        result = guard.check("codex", 0, True, self.store)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["previous_count"], 3)
+
+    def test_any_drop_passes_without_manual_ack(self):
+        for previous, count in ((120, 40), (120, 110), (12, 4), (30, 1), (8, 8), (3, 9)):
+            with self.subTest(previous=previous, count=count):
+                guard.record("codex", previous, self.store)
+                result = guard.check("codex", count, True, self.store)
+                self.assertTrue(result["ok"])
+                self.assertIsNone(result["reason"])
+                self.assertEqual(result["previous_count"], previous)
+
+    def test_check_never_writes_the_baseline(self):
         guard.record("codex", 120, self.store)
-        self.assertFalse(guard.check("codex", 40, True, self.store)["ok"])
-        self.assertTrue(guard.check("codex", 110, True, self.store)["ok"])
-        guard.record("claude", 12, self.store)
-        self.assertTrue(guard.check("claude", 4, True, self.store)["ok"])  # 降幅 8 ≤ 10
+        guard.check("codex", 0, True, self.store)
+        guard.check("codex", 5, False, self.store)
+        self.assertEqual(guard._load(self.store), {"codex": 120})
 
     def test_store_permissions(self):
         guard.record("codex", 1, self.store)

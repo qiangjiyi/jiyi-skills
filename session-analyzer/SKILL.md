@@ -6,13 +6,14 @@ description: >
   本 skill 自动探测本机装了哪些 Agent（Claude Code、Codex、Antigravity、Antigravity CLI、ZCode、
   WorkBuddy、Cursor、豆包、Grok Bot），只读扫描出「会话已删、数据还在」的残留（数据库行、日志、
   侧栏状态、卫星文件、输出目录、遗留文件、本地缓存），生成带真实 App 图标的网页报告，按 Agent
-  一键清理（文件进废纸篓，数据库行直接硬删不留备份；记忆文件永远保留）。Claude Code 命令行和
-  Antigravity CLI 这两类自带删不了的会话，可以在报告里单独删除。
+  一键清理（文件进废纸篓，数据库行直接硬删不留备份；记忆文件永远保留）。Claude Code 命令行、
+  Codex 命令行任务、Antigravity CLI、Cursor、Antigravity App 的会话会在报告里逐条列出，可以在页面上
+  点名删除。
   务必在以下场景使用：用户说"会话删了还有残留""删得不彻底""清理 AI 会话残留""Claude 删了的会话
   还占空间""Codex 侧栏还有旧标题""no rollout found""幽灵条目""agy 会话怎么删""会话太多"
-  "清理各个 Agent 的会话""session cleanup"时。
-  注意：本 skill 不在网页上删除普通会话——删会话请回到各 Agent 自己的界面；也不是整机磁盘分析
-  （那是 storage-analyzer）。
+  "清理各个 Agent 的会话""session cleanup""存活数和界面里的对不上""已归档会话在哪"时。
+  注意：除上面列出的几类，本 skill 不在网页上删除普通会话——其余 Agent 删会话请回到它自己的界面；
+  也不是整机磁盘分析（那是 storage-analyzer）。
 ---
 
 # Session Analyzer
@@ -35,15 +36,16 @@ description: >
 |---|---|---|---|---|
 | Claude Code | `~/.claude/projects/*/<sid>.jsonl`，扣掉桌面版 `deleted_<id>` 标记 | 桌面版已删会话的 jsonl / 卫星目录 / session-env、父会话已没的已归档 btw 旁支（连同桌面索引）、孤儿卫星、陈旧 `sessions/<pid>.json` | 否 | ✅ 命令行会话（无桌面索引的）、父会话还在的已归档 btw 旁支（10 分钟内活跃的不删） |
 | Codex | `state_5.sqlite` 的 `threads` | `.codex-global-state.sqlite` 白名单引用、各库孤儿行、`logs_2` 日志、shell 快照、visualizations、writer lock、旧版遗留文件 | **ChatGPT** | ✅ `codex exec` 命令行任务（App 侧栏看不到，10 分钟内活跃的不删） |
-| Antigravity | 侧栏索引 proto + `conversation_summaries.db`（并上 CLI 存活集合），扣掉父会话已删的子 Agent | 孤儿会话文件、`app_storage.json` 布局键、父会话已删的子 Agent（proto 条目 + 库行） | **Antigravity** | ❌ |
+| Antigravity | 侧栏索引 proto + `conversation_summaries.db`（并上 CLI 存活集合），扣掉父会话已删的子 Agent | 孤儿会话文件、`app_storage.json` 布局键、父会话已删的子 Agent（proto 条目 + 库行） | **Antigravity** | ✅ 全部存活会话逐条列出（含 0 步空会话、只在数据库里的行）；需先退出 Antigravity，子 Agent 随父会话删 |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversation_summaries.db`（并上 App 存活集合） | 孤儿会话文件、30 天前的日志 | 否（`agy` 进程运行中拒删） | ✅ 全部会话 |
 | ZCode | `cli/db/db.sqlite` 的 `session` | 孤儿卫星目录 / rollout / 任务索引行 / 消息行 | 否（10 分钟内活跃的不清） | ❌ |
 | WorkBuddy | `workbuddy.db.sessions` ∪ 会话 jsonl | 卫星孤儿、索引孤儿条目、无主临时工作目录 | **WorkBuddy** | ❌ |
-| Cursor | `state.vscdb` 的 `composerHeaders` ∪ CLI chats | `cursorDiskKV` 白名单前缀孤儿键、搜索索引行、agent-transcripts | **Cursor**（仅 IDE 库） | ✅ 全部会话：界面会话和已归档会话（Cursor 界面只能归档、删不掉；需先退出 Cursor，数据库行硬删，子 Agent 随父会话删）+ `cursor-agent` 命令行会话；10 分钟内活跃的不删 |
+| Cursor | `state.vscdb` 的 `composerHeaders` ∪ CLI chats | `cursorDiskKV` 白名单前缀孤儿键、搜索索引行、agent-transcripts | **Cursor**（仅 IDE 库） | ✅ 全部会话：界面会话、已归档会话和已归档草稿（Cursor 界面只能归档、删不掉，已归档列表里也看不到草稿；需先退出 Cursor，数据库行硬删，子 Agent 随父会话删）+ `cursor-agent` 命令行会话；10 分钟内活跃的不删 |
 | 豆包 / Grok Bot ☁️ | 无（会话在云端） | 本地工作目录 / 日志 / 缓存 | **对应 App** | ❌ |
 
 - **存活数拆分**：collector 返回 `live_breakdown`，页面显示如「存活 10 个（App 2 · 命令行任务 8）」。Codex 按
-  App / 终端 / 命令行任务 / 其他 / 已归档；Claude 按桌面 / btw 旁支 / 命令行 / 已归档；Antigravity 按主会话 / 子 Agent；Cursor 按 IDE / 子 Agent / 已归档 / 命令行（`cursor-agent`），空白窗口的草稿占位 `empty-state-draft` 不计数。
+  App / 终端 / 命令行任务 / 其他 / 已归档；Claude 按桌面 / btw 旁支 / 命令行 / 已归档；Antigravity 按主会话 / 子 Agent；Cursor 按 IDE / 子 Agent / 已归档 / 已归档草稿 / 命令行（`cursor-agent`），空白窗口的草稿占位 `empty-state-draft` 不计数。
+  界面里看到的会话数和「存活」对不上是正常的：存活数按本地索引 / 数据库行算，界面会按工作区筛、也不列没发过消息的会话。
 - **宿主识别**：沿进程祖先链找，命令行带 App 路径片段（`host_markers`）或 argv[0] 是裸程序名（`host_commands`，如经 PATH 启动的 `claude --resume`）都算命中，离自己最近的优先。
 - **宿主永不被关闭**：在 ChatGPT / Antigravity / WorkBuddy 等 App 里运行时，那个 Agent 的清理会被拒绝，
   建议换到 ZCode 或 Claude Code 里运行。
@@ -57,9 +59,9 @@ description: >
   Agent 数据。唯一的写是 `--json-out` 指定的快照（`0600` 原子写）。
 - **服务端实时重算。** 点「清理」时，`server.py` 对该 Agent 重新 `collect()`，只清这一次算出来的残留；
   不信任页面或快照里的任何 id / 路径，客户端也传不了。
-- **存活集合异常即停（`guard.py`）。** 读不到存活记录、存活数归零、或比上次骤降（降幅超过 50% 且超过
-  10 个）时，该 Agent 不允许清理，页面提示原因；用户确认「是我删的」后才更新基线
-  （`~/.cache/session-analyzer/live_counts.json`）。防止 App 升级导致会话「看起来消失」时被误删。
+- **存活记录读不出即停（`guard.py`）。** 只有存活集合本身读不到（数据库被锁、结构不认识）时，该 Agent
+  才不允许清理，页面提示原因。存活数下降或归零不拦截、也不要求确认——默认就是用户自己在 App 里删的
+  （用户 2026-11-30 决定）；清理成功或网页删除会话后更新基线 `~/.cache/session-analyzer/live_counts.json`。
 - **只清白名单。** 每个 collector 只处理确证的结构；结构未确证的（如 Antigravity 事件文件）
   标为「仅报告」，不清理；不认识的一律不碰。App 自己写的删除标记
   （Claude `deleted_<id>`、Codex `codex-writing-block-deleted-thread-v1:<id>`）永远保留。
@@ -114,8 +116,8 @@ disown
 
 页面上：
 - 每个 Agent 一个分区：真实图标、存活会话数、残留按类别折叠、「清理全部残留」。
-- App 运行中时显示提示条和「关闭并清理」；guard 拦截时显示原因和「我确认这些会话是我删的」。
-- Claude Code / Codex / Antigravity CLI / Cursor 分区底部有「命令行会话」列表，可逐个删除，也可点标题行的「全部删除」一键删掉该 Agent 的全部命令行会话（只删页面打开时已列出的；10 分钟内有更新的跳过，避免删到正在跑的会话；单条失败不影响其余，结果里报失败数）。
+- App 运行中时显示提示条和「关闭并清理」；存活记录读不出时显示原因（存活数下降不再拦截，也不需要确认）。
+- Claude Code / Codex / Antigravity CLI / Cursor / Antigravity 分区底部有可删会话列表（Antigravity 列出全部存活会话，标题标明「子 Agent / 仅数据库 / 空会话」，并显示步数和创建来源；Cursor 含已归档草稿），可逐个删除，也可点标题行的「全部删除」一键删掉该 Agent 列表里的全部会话（只删页面打开时已列出的；10 分钟内有更新的跳过，避免删到正在跑的会话；单条失败不影响其余，结果里报失败数）。要改 App 自己数据库 / 索引的会话（Cursor 界面会话、Antigravity 的全部会话）在 App 运行时会先问一句「退出并删除」，宿主 App 不会被关。
 - 顶栏「全部清理」依次清理所有可清理的 Agent，需要退出 App 的会跳过。
 
 只读静态报告（分享 / 留存，无按钮）：
@@ -145,7 +147,8 @@ guard 拦截了哪些 Agent 及原因；需要退出哪些 App；宿主不合适
     "residues": [{"rid", "agent", "session_id", "title", "category", "location", "size",
                   "reversible", "report_only", "target"}],
     "residue_count": 103, "residue_size": 176568,     // 不含 report_only
-    "cli_sessions": [{"id", "title", "cwd", "mtime", "size", "project_id"}],
+    "cli_sessions": [{"id", "title", "cwd", "mtime", "size", "project_id",
+                      "steps?", "source?", "created?"}],   // 可删会话；带 ? 的三项目前只有 Antigravity 提供
     "projects": [ /* v1 的项目 → 会话树，只读展示用 */ ]
   }]
 }
@@ -167,6 +170,10 @@ guard 拦截了哪些 Agent 及原因；需要退出哪些 App；宿主不合适
   `state_5.sqlite` 的 `projects` 表不自动清理（无法确证 App 的行为）。
 - **Antigravity 索引格式**：2026-11 起侧栏索引顶层多了 field2 附加记录（会话 id + 时间戳），解析器已兼容；
   App 与 CLI 会互相引用对方的会话，判残留时两端存活集合合并计算。
+- **Antigravity 存活数比界面多**：界面按工作区筛、也不列没发过消息的会话，而存活数按「侧栏索引 ∪ 数据库行」
+  算。列表里的「空会话」多半是 ACP 客户端（如 Paseo 的 Antigravity provider 后台探测模型）留下的 0 步会话，
+  「仅数据库」是侧栏索引里已经没有、库里还留着的行；两类在界面里都看不到，只能在报告页删。删 App 会话要改
+  侧栏索引和库，App 运行时会回写，所以必须先退出。
 - **Claude 已归档 btw 旁支**：主会话里点 btw 问完关掉，桌面版会把旁支标成已归档，但归档列表不显示旁支，App 里看不到也删不掉。所有引用索引都是「已归档 + `forkedFromSessionId`」的会话：父会话索引全不在了 → 残留（jsonl、卫星、`local_<id>.json` 一起进废纸篓）；父会话还在 → 列进「命令行会话」，标题带「已归档旁支 ·」，单独删除时连同桌面索引一起删。未归档的旁支、普通已归档会话都不动（App 归档列表里能看到）。
 - **Cursor 已归档会话在哪看**：Agents 窗口侧栏「Repositories」右边的筛选图标（Customize Sidebar）→ Filters → **Archived**，侧栏就只显示已归档的，条目上有「Unarchive」；筛选菜单里「Reset」恢复默认。经典 IDE 界面则在 Agent 历史列表底部折叠的「Archived (N)」。
 - **Claude 桌面版**：一个桌面会话续聊后可能对应多个命令行会话 id，目前按 `cliSessionId` 与
@@ -180,11 +187,11 @@ session-analyzer/
 ├── scripts/
 │   ├── agent_registry.py          # Agent 注册表：探测 / 关闭清单 / 记忆保护 / 宿主判定 / 门禁 / 图标来源
 │   ├── residue.py                 # 残留数据模型与 collector 分派（v2 核心契约）
-│   ├── guard.py                   # 存活集合异常即停
+│   ├── guard.py                   # 存活记录读不出即停（存活数下降不拦截）
 │   ├── residue_claude.py          # Claude：桌面版删除标记 + 卫星孤儿 + F7 命令行会话删除
 │   ├── residue_codex.py           # Codex：各库孤儿行、文件孤儿、遗留文件
 │   ├── codex_state_db.py          # Codex 新侧栏状态库（.codex-global-state.sqlite）白名单解析 / 剪除
-│   ├── residue_antigravity.py     # Antigravity App 残留
+│   ├── residue_antigravity.py     # Antigravity App 残留 + 存活会话列表与单会话删除
 │   ├── agents_agy_cli.py          # Antigravity CLI：扫描 + 残留 + 单会话删除
 │   ├── residue_misc.py            # ZCode / WorkBuddy / Cursor / 豆包 / Grok Bot 残留
 │   ├── app_icons.py               # 从已安装 App 提取真实图标

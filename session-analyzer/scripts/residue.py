@@ -37,6 +37,7 @@ residue 条目（make() 构造，字段固定）：
 
 cli_session 条目（F7）：
     {"id", "title", "cwd", "mtime", "size", "project_id"}
+    可选展示字段：steps（步数）、source（创建来源）、created（创建时间）。前端只在字段存在时展示。
 """
 from __future__ import annotations
 
@@ -71,7 +72,7 @@ COLLECTORS: dict[str, tuple[str, str | None]] = {
 }
 
 # F7：只有这几类会话允许在网页上删除（codex 只开放 codex exec 命令行任务）
-CLI_DELETABLE = ("claude", "antigravity_cli", "codex", "cursor")
+CLI_DELETABLE = ("claude", "antigravity_cli", "codex", "cursor", "antigravity")
 
 
 def make(agent: str, session_id: str | None, category: str, location: str, size: int,

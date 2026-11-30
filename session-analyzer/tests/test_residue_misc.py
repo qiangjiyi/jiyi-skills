@@ -400,6 +400,40 @@ class MiscTests(unittest.TestCase):
         self.assertFalse(any(LIVE in k for k in keys))
         self.assertFalse((self.dot / "projects" / "enc" / "agent-transcripts" / LIVE).exists())
 
+    def test_cursor_archived_drafts_listed_and_deletable(self):
+        # Cursor 界面的已归档列表不显示草稿，这些行只能在这里看到和删掉；未归档的新建草稿仍是界面占位，不列
+        self.cursor()
+        archived_draft = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        fresh_draft = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        con = sqlite3.connect(self.cdb)
+        for col in ("workspaceId TEXT", "isArchived INTEGER", "isSubagent INTEGER",
+                    "lastUpdatedAt INTEGER", "createdAt INTEGER", "value TEXT"):
+            con.execute(f"ALTER TABLE composerHeaders ADD COLUMN {col}")
+        con.executemany("INSERT INTO composerHeaders VALUES (?,?,?,?,?,?,?)", [
+            (archived_draft, "empty-window", 1, 0, OLD_MS, OLD_MS, json.dumps({"isDraft": True})),
+            (fresh_draft, "ws1", 0, 0, OLD_MS, OLD_MS, json.dumps({"isDraft": True})),
+        ])
+        con.commit()
+        con.close()
+        out = self.collect("cursor")
+        self.assertEqual({b["label"]: b["count"] for b in out["live_breakdown"]}["已归档草稿"], 1)
+        listed = {s["id"]: s for s in out["cli_sessions"]}
+        self.assertIn(archived_draft, listed)
+        self.assertNotIn(fresh_draft, listed)
+        self.assertEqual(listed[archived_draft]["title"], "已归档草稿 · (草稿)")
+        self.assertEqual(listed[archived_draft]["cwd"], "(无工作区窗口)")
+        self.assertEqual(listed[archived_draft]["project_id"], "ide:empty-window")
+
+        with mock.patch.object(agent_registry, "running_apps", return_value=["Cursor"]):
+            with self.assertRaises(ValueError):
+                misc.delete_cli_session("cursor", archived_draft, "rm", home=self.home)
+        with mock.patch.object(agent_registry, "running_apps", return_value=[]):
+            result = misc.delete_cli_session("cursor", archived_draft, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        headers = {r[0] for r in query(self.cdb, "SELECT composerId FROM composerHeaders")}
+        self.assertNotIn(archived_draft, headers)
+        self.assertIn(fresh_draft, headers)
+
     def test_cursor_cli_recent_session_is_refused(self):
         self.cursor()
         chat = self.dot / "chats" / "hash" / CLI

@@ -163,28 +163,41 @@ def _error(exc):
     return {"ok": False, "error": type(exc).__name__, "reason": "操作失败，请重新扫描后重试。"}
 
 
+def _close_running(key):
+    """close_apps 时退出该 Agent 的 App。返回 None 表示已全部退出，否则返回错误 entry。"""
+    running = agent_registry.running_apps(key)
+    if running is None:
+        return {"agent": key, "status": "error", "reason": "无法读取 App 运行状态，已停止清理。"}
+    if not running:
+        return None
+    if agent_registry.host_info()["key"] == key:
+        return {"agent": key, "status": "error", "need_close": running,
+                "reason": "不能关闭当前宿主 App，请换一个 Agent 运行后重试。"}
+    apps = {app.display: app for app in agent_registry.BY_KEY[key].apps}
+    for name in running:
+        if close_agents.close_one(apps[name]) not in ("closed", "not_running"):
+            break
+    # close_one 的结果之外再次检查，进程表未知也不能继续。
+    if agent_registry.running_apps(key) != []:
+        return {"agent": key, "status": "error", "need_close": running,
+                "reason": "App 未全部退出，已停止清理。"}
+    return None
+
+
 def _clean_one(key, close_apps):
     entry = {"agent": key}
     try:
-        running = agent_registry.running_apps(key)
-        if running is None:
-            return dict(entry, status="error", reason="无法读取 App 运行状态，已停止清理。")
-        if running:
-            if not close_apps:
+        if close_apps:
+            failed = _close_running(key)
+            if failed:
+                return failed
+        else:
+            running = agent_registry.running_apps(key)
+            if running is None:
+                return dict(entry, status="error", reason="无法读取 App 运行状态，已停止清理。")
+            if running:
                 return dict(entry, status="need_close", need_close=running,
                             reason="请先退出这些 App，再清理残留。")
-            if agent_registry.host_info()["key"] == key:
-                return dict(entry, status="error", need_close=running,
-                            reason="不能关闭当前宿主 App，请换一个 Agent 运行后重试。")
-            apps = {app.display: app for app in agent_registry.BY_KEY[key].apps}
-            closed = True
-            for name in running:
-                if close_agents.close_one(apps[name]) not in ("closed", "not_running"):
-                    closed = False
-            # close_one 的结果之外再次检查，进程表未知也不能继续。
-            if not closed or agent_registry.running_apps(key) != []:
-                return dict(entry, status="error", need_close=running,
-                            reason="App 未全部退出，已停止清理。")
 
         collected = residue.collect_agent(key)
         checked = guard.check(key, collected["live_count"], collected["read_ok"])
@@ -217,11 +230,17 @@ def handle_clean(req):
     return 200, {"ok": True, "results": [_clean_one(k, close_apps) for k in keys]}
 
 
+def _session_touches_app(key, session):
+    """删这个会话会不会改 App 自己的数据库 / 索引（App 运行中会回写）。
+
+    Cursor 只有界面会话要退出；Antigravity 的 hub 运行中会把内存里的索引写回，所有会话都要退出。"""
+    if key == "antigravity":
+        return True
+    return key == "cursor" and str(session.get("project_id", "")).startswith("ide:")
+
+
 def _needs_close(key, session):
-    """要改 App 数据库的会话（目前是 Cursor 界面会话）：App 运行中或进程表读不到时返回 True。"""
-    if key != "cursor" or not str(session.get("project_id", "")).startswith("ide:"):
-        return False
-    return agent_registry.running_apps(key) != []
+    return _session_touches_app(key, session) and agent_registry.running_apps(key) != []
 
 
 def handle_delete(req):
@@ -236,9 +255,15 @@ def handle_delete(req):
         collected = residue.collect_agent(key)
         current = [s for s in collected["cli_sessions"] if s["id"] == sid]
         if not current:
-            return 403, {"ok": False, "error": "会话不在当前命令行会话集合中。"}
+            return 403, {"ok": False, "error": "会话不在当前可删除的会话集合中。"}
         if _needs_close(key, current[0]):
-            return 409, {"ok": False, "error": "请先退出 Cursor 再删除界面会话。"}
+            if req.get("close_apps") is not True:
+                return 409, {"ok": False, "status": "need_close",
+                             "need_close": agent_registry.running_apps(key) or [],
+                             "error": f"请先退出 {agent_registry.BY_KEY[key].name} 再删除该会话。"}
+            failed = _close_running(key)
+            if failed:
+                return 409, dict(failed, ok=False, error=failed["reason"])
         result = residue.delete_cli_session(key, sid)
         after = residue.collect_agent(key)
         # 用户亲手删的会话，存活数下降是预期内的，更新基线免得下次清理被 guard 误拦。
@@ -260,6 +285,12 @@ def handle_delete_all(req):
     if not snapshot or key not in residue.CLI_DELETABLE:
         return 403, {"ok": False, "error": "不允许删除该 Agent 的会话。"}
     try:
+        # 只有列表里确实有「要退出 App 才能删」的会话时才替用户退出，命令行会话不惊动 App。
+        if (req.get("close_apps") is True
+                and any(_session_touches_app(key, s) for s in snapshot.get("cli_sessions", []))):
+            failed = _close_running(key)
+            if failed:
+                return 409, dict(failed, ok=False, error=failed["reason"])
         collected = residue.collect_agent(key)
         if not collected["read_ok"]:
             return 403, {"ok": False, "error": "读不到存活会话记录，不能删除。"}

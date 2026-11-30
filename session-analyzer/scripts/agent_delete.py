@@ -663,14 +663,14 @@ ZCODE_LIVE_WINDOW_MS = 10 * 60 * 1000
 ZCODE_SESS_RE = re.compile(r"^sess_[0-9a-f-]{8,}$")
 
 
-def _zcode_root() -> Path:
-    return HOME / ".zcode" / "cli"
+def _zcode_root(home: Path | None = None) -> Path:
+    return (home or HOME) / ".zcode" / "cli"
 
 
-def _zcode_live_sids() -> set:
+def _zcode_live_sids(home: Path | None = None) -> set:
     """ZCode 数据库中现存会话的 sess id 全集（空目录清理的 keep 白名单：
     活跃会话恰好为空的 exec/ 目录不应被收掉）。读不了库时返回空集（保守）。"""
-    db = _zcode_root() / "db" / "db.sqlite"
+    db = _zcode_root(home) / "db" / "db.sqlite"
     if not db.exists():
         return set()
     live: set[str] = set()
@@ -693,8 +693,8 @@ def _zcode_live_sids() -> set:
     return live
 
 
-def _zcode_satellite_paths(sid: str) -> list:
-    root = _zcode_root()
+def _zcode_satellite_paths(sid: str, home: Path | None = None) -> list:
+    root = _zcode_root(home)
     return [
         root / "artifacts" / sid,
         root / "exec" / sid,
@@ -704,7 +704,8 @@ def _zcode_satellite_paths(sid: str) -> list:
     ]
 
 
-def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None) -> dict:
+def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None,
+                          *, home: Path | None = None) -> dict:
     """Delete ZCode sessions + satellites + DB rows + task-index rows.
 
     ids 里两类条目（与 scan 的呈现一致）：
@@ -720,9 +721,10 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
     - 最近 10 分钟内仍有更新的会话视为「正在运行」，直接拒绝删除。
     """
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    root = _zcode_root()
+    base = home or HOME
+    root = _zcode_root(base)
     state_db = root / "db" / "db.sqlite"
-    tasks_db = HOME / ".zcode" / "v2" / "tasks-index.sqlite"
+    tasks_db = base / ".zcode" / "v2" / "tasks-index.sqlite"
     removed, errors = [], []
     db_rows: dict = {}
 
@@ -761,9 +763,10 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
                             "会话 %s 最近 10 分钟内仍有活动（可能正在运行），已拒绝删除；"
                             "请先结束该会话再试。" % live[0])
                     con.execute("PRAGMA foreign_keys = ON")
-                    cur = con.execute(
-                        f"DELETE FROM input_history WHERE session_id IN ({qmarks})", list(sess_ids))
-                    db_rows["db.sqlite:input_history"] = cur.rowcount
+                    if _table_exists(con, "input_history"):
+                        cur = con.execute(
+                            f"DELETE FROM input_history WHERE session_id IN ({qmarks})", list(sess_ids))
+                        db_rows["db.sqlite:input_history"] = cur.rowcount
                     cur = con.execute(
                         f"DELETE FROM session WHERE id IN ({qmarks})", list(sess_ids))
                     db_rows["db.sqlite:session(cascade)"] = cur.rowcount
@@ -777,7 +780,7 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
 
     # 2) 卫星文件（含数据库里不存在的孤儿残留目录/文件）
     for sid in sorted(sess_ids):
-        for p in _zcode_satellite_paths(sid):
+        for p in _zcode_satellite_paths(sid, base):
             _safe_remove(p, mode, removed, errors)
 
     # 3) v2 任务索引行（会话删除后索引行必须同步消失，否则任务列表留死条目）
@@ -786,7 +789,7 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
         try:
             con = sqlite3.connect(tasks_db)
             try:
-                if tids:
+                if tids and _table_exists(con, "tasks"):
                     qmarks = ",".join("?" * len(tids))
                     cur = con.execute(
                         f"DELETE FROM tasks WHERE task_id IN ({qmarks})", tids)
@@ -799,8 +802,9 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
 
     # 4) 收尾：清空目录（护住仍存活会话的卫星目录，即使它暂时是空的）
     try:
-        prune_empty_dirs(prune_roots()["zcode"], mode, removed,
-                         keep_names=_zcode_live_sids())
+        zcode_prune = [root / sub for sub in ("artifacts", "exec", "image-cache", "agents", "rollout")]
+        prune_empty_dirs(zcode_prune, mode, removed,
+                         keep_names=_zcode_live_sids(base))
     except Exception as e:
         errors.append(f"prune: {e}")
     return {"removed": removed, "errors": errors, "db_rows": db_rows}

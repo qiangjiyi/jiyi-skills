@@ -135,10 +135,46 @@ class MiscTests(unittest.TestCase):
         out = self.collect("zcode")
         self.assertEqual(out["live_count"], 1)
         self.assertGreater(out["live_size"], 0)
+        self.assertEqual([s["id"] for s in out["cli_sessions"]], [ZLIVE])
         self.assertEqual({r["session_id"] for r in out["residues"]}, {ZDEAD})
         self.assertEqual(len(out["residues"]), 9)  # 4 卫星 + rollout + 3 正文表 + tasks
         self.assertEqual(before, {p: p.read_bytes() for p in before})
         self.assertFalse(list(self.home.rglob("*.bak")))
+
+    def test_zcode_delete_cli_session_cascades_and_blocks_recent(self):
+        self.zcode()
+        child = "sess_subagent_agent_" + "9" * 8 + "-1"
+        con = sqlite3.connect(self.zdb)
+        con.execute("INSERT INTO session VALUES (?,?,?)", (child, ZLIVE, OLD_MS))
+        con.commit()
+        con.close()
+
+        out = self.collect("zcode")
+        self.assertEqual(out["live_count"], 2)
+        # 子 Agent 随父会话一起删除，不单独列在 cli_sessions 里
+        self.assertEqual([s["id"] for s in out["cli_sessions"]], [ZLIVE])
+        self.assertEqual(out["live_breakdown"], [{"label": "主会话", "count": 1}, {"label": "子 Agent", "count": 1}])
+
+        # 最近 10 分钟内更新的会话拒绝删除
+        con = sqlite3.connect(self.zdb)
+        con.execute("UPDATE session SET time_updated=? WHERE id=?", (int(time.time() * 1000), ZLIVE))
+        con.commit()
+        con.close()
+        with self.assertRaisesRegex(ValueError, "10 分钟"):
+            misc.delete_cli_session("zcode", ZLIVE, "rm", home=self.home)
+
+        # 恢复为旧会话后可删除，级联清掉父+子会话、卫星文件与 tasks 索引行
+        con = sqlite3.connect(self.zdb)
+        con.execute("UPDATE session SET time_updated=? WHERE id=?", (OLD_MS, ZLIVE))
+        con.commit()
+        con.close()
+        result = misc.delete_cli_session("zcode", ZLIVE, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertGreater(result["cleaned"], 0)
+        self.assertEqual(query(self.zdb, "SELECT id FROM session"), [])
+        self.assertEqual(query(self.tasks, f"SELECT task_id FROM tasks WHERE task_id='{ZLIVE}'"), [])
+        self.assertFalse((self.zroot / "artifacts" / ZLIVE).exists())
+        self.assertEqual(self.collect("zcode")["cli_sessions"], [])
 
     def test_zcode_clean_preserves_live_and_active(self):
         self.zcode()

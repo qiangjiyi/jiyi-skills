@@ -692,6 +692,31 @@ class CLITests(Fixture):
             self.delete()
         self.assertEqual(before, snapshot(self.home))
 
+    def test_collect_skips_recent_orphan_residue_until_inactive(self):
+        orphan = write(self.root / "conversations" / f"{D}.db", b"recent", age=10)
+        self.assertEqual(cli.collect(self.home)["residues"], [])
+        old = time.time() - 3600
+        os.utime(orphan, (old, old))
+        state = cli.collect(self.home)
+        self.assertEqual({r["session_id"] for r in state["residues"]}, {D})
+        result = cli.clean(state["residues"], "rm")
+        self.assertEqual(result["failed"], [])
+        self.assertFalse(orphan.exists())
+
+
+class CliProcessGateTests(unittest.TestCase):
+    def test_cli_processes_running_ignores_shells_and_arguments(self):
+        table = {
+            100: (1, "/bin/zsh -c ls ~/.gemini/antigravity-cli"),
+            101: (1, "python3 /tmp/tool.py --dir /Users/me/.gemini/antigravity-cli"),
+            102: (1, "/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+        }
+        self.assertFalse(agent_registry.cli_processes_running("antigravity_cli", table=table))
+        table[103] = (1, "/Users/me/.local/bin/agy chat")
+        self.assertTrue(agent_registry.cli_processes_running("antigravity_cli", table=table))
+        table_cmd = {104: (1, "agy --resume")}
+        self.assertTrue(agent_registry.cli_processes_running("antigravity_cli", table=table_cmd))
+
 
 class PeerLiveTests(Fixture):
     """App 侧栏会显示 agy 建的会话：两端互相引用时，任何一端存活都不算残留。"""

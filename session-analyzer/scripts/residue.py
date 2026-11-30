@@ -72,7 +72,7 @@ COLLECTORS: dict[str, tuple[str, str | None]] = {
 }
 
 # F7：只有这几类会话允许在网页上删除（codex 只开放 codex exec 命令行任务）
-CLI_DELETABLE = ("claude", "antigravity_cli", "codex", "cursor", "antigravity")
+CLI_DELETABLE = ("claude", "antigravity_cli", "codex", "cursor", "antigravity", "zcode")
 
 
 def make(agent: str, session_id: str | None, category: str, location: str, size: int,

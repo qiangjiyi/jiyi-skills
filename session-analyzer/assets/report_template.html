@@ -344,6 +344,7 @@ const CLI_LABELS = {
   codex: {title: "命令行任务（codex exec，App 侧栏里看不到）", note: "需先退出 ChatGPT。"},
   cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话、已归档会话和已归档草稿要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
   antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：会话文件、侧栏索引条目与数据库行都直接删除，不可恢复；子 Agent 随父会话一起删。"},
+  zcode: {title: "存活会话（ZCode 本身不提供删除，可在这里删）", note: "不需要退出 ZCode；数据库行与卫星文件都直接删除，不可恢复，子 Agent 随父会话一起删，最近 10 分钟内有活动的会话会跳过。"},
 };
 const CLI_DEFAULT = {title: "命令行会话（自带功能无法删除）", note: ""};
 

@@ -150,13 +150,73 @@ def _collect_zcode(home: Path) -> dict:
     tasks = _rows(tasks_db, "tasks", home)
     # deleted 是 v1 的删除标记，不把标记本身作为孤儿清掉。
     tables.append((tasks_db, "tasks", "task_id", [r for r in tasks if r["deleted"] == 0]))
+    sess_sizes: dict[str, int] = defaultdict(int)
+    sess_mtimes: dict[str, int] = defaultdict(int)
+    for sid, _, p in paths:
+        if sid in live:
+            sess_sizes[sid] += c.dir_size(p)
+            sess_mtimes[sid] = max(sess_mtimes[sid], c.mtime_of(p))
     for path, table, column, rows in tables:
         for row in rows:
             sid = row[column]
             if _recent_row(row, path, cutoff):
                 active.add(sid)
             if sid in live and table != "tasks":
-                out["live_size"] += len(str(row.get("data") or "").encode())
+                nbytes = len(str(row.get("data") or "").encode())
+                out["live_size"] += nbytes
+                sess_sizes[sid] += nbytes
+
+    # ZCode 本身不提供删除会话能力，存活会话交给网页删除；子 Agent 随父会话级联删除，不单独列出。
+    # 先把子 Agent 的字节数和最新活跃时间并回所属顶层父会话，避免删除全部时误判活跃状态。
+    parent_of = {r["id"]: r.get("parent_id") for r in sessions}
+    def _top_parent(sid: str) -> str:
+        cur, seen = sid, {sid}
+        while parent_of.get(cur) in live and parent_of[cur] not in seen:
+            cur = parent_of[cur]
+            seen.add(cur)
+        return cur
+
+    top_sizes: dict[str, int] = defaultdict(int)
+    top_mtimes: dict[str, int] = defaultdict(int)
+    subagent_count = 0
+    for r in sessions:
+        sid = r["id"]
+        top = _top_parent(sid)
+        if top != sid:
+            subagent_count += 1
+        top_sizes[top] += sess_sizes[sid]
+        updated = r.get("time_updated") or r.get("time_created") or 0
+        row_mtime = int(updated // 1000) if isinstance(updated, (int, float)) else 0
+        top_mtimes[top] = max(top_mtimes[top], row_mtime, sess_mtimes[sid])
+
+    cli_sessions = []
+    for r in sessions:
+        sid = r["id"]
+        if parent_of.get(sid) in live:
+            continue
+        cwd = (r.get("path") or "").strip() if isinstance(r.get("path"), str) else ""
+        title = (r.get("title") or "").strip() if isinstance(r.get("title"), str) else ""
+        item = {
+            "id": sid,
+            "title": title or "(无标题)",
+            "cwd": cwd,
+            "mtime": top_mtimes[sid],
+            "size": top_sizes[sid],
+            "project_id": cwd or "(projectless)",
+        }
+        created = r.get("time_created")
+        if isinstance(created, (int, float)) and created > 0:
+            item["created"] = int(created // 1000)
+        cli_sessions.append(item)
+    cli_sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    out["cli_sessions"] = cli_sessions
+    if subagent_count:
+        main_count = out["live_count"] - subagent_count
+        out["live_breakdown"] = [
+            {"label": label, "count": count}
+            for label, count in (("主会话", main_count), ("子 Agent", subagent_count))
+            if count
+        ]
 
     # 子代理 transcript 在父 agents/<id>/ 下；父行缺失时也保住仍存活的子代理。
     active.update(r.get("parent_id") for r in sessions if r.get("parent_id"))
@@ -398,21 +458,24 @@ def _cursor_cli_session(chat: Path, projects: Path) -> dict:
 
 
 def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path | None = None) -> dict:
-    if key != "cursor":
+    if key not in ("cursor", "zcode"):
         raise ValueError("该 Agent 不支持在网页上删除会话")
     home = Path(home or residue.HOME).absolute()
     current = _collect(key, home)
     sessions = [s for s in current["cli_sessions"] if s["id"] == session_id]
     if not current["read_ok"] or len(sessions) != 1:
-        raise ValueError("该会话不是可删除的命令行会话")
+        raise ValueError("该会话不是可删除的会话")
     session = sessions[0]
     if time.time() - session["mtime"] < c.LIVE_WINDOW_MS / 1000:
         raise ValueError("会话 10 分钟内仍有活动")
-    dot = home / ".cursor"
-    user = home / "Library" / "Application Support" / "Cursor" / "User"
     result = residue.make_result()
-    # 界面会话要改 state.vscdb：Cursor 运行中会回写，_delete_ide 的门禁要求先退出
-    deleted = agents_cursor.delete(session["project_id"], [session_id], mode, dot=dot, user=user)
+    if key == "zcode":
+        deleted = agent_delete.delete_zcode_sessions([session_id], mode, home=home)
+    else:
+        dot = home / ".cursor"
+        user = home / "Library" / "Application Support" / "Cursor" / "User"
+        # 界面会话要改 state.vscdb：Cursor 运行中会回写，_delete_ide 的门禁要求先退出
+        deleted = agents_cursor.delete(session["project_id"], [session_id], mode, dot=dot, user=user)
     rows = sum(deleted.get("db_rows", {}).values())
     result["removed"].extend(deleted["removed"])
     result["hard_deleted"] = rows
@@ -420,7 +483,7 @@ def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path |
     if mode == "trash":
         result["trashed_bytes"] = session["size"]
     for _ in deleted["errors"]:
-        result["failed"].append({"rid": f"cursor:session:{session_id}", "error": "会话文件删除失败"})
+        result["failed"].append({"rid": f"{key}:session:{session_id}", "error": "会话文件删除失败"})
     return result
 
 

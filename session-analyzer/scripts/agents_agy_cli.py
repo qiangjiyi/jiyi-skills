@@ -105,7 +105,7 @@ def collect(home: Path = residue.HOME) -> dict:
     result["live_count"] = len(live)
     result["live_size"] = sum(item["size"] for item in result["cli_sessions"])
     for sid, paths in files.items():
-        if sid not in live and sid not in peer:
+        if sid not in live and sid not in peer and not _is_recent(root, sid):
             result["residues"].extend(ag._path_residue(KEY, sid, p, root) for p in paths)
     logs = root / "log"
     if logs.is_dir() and ag._plain_path(logs, root):
@@ -125,6 +125,22 @@ def _require_stopped(mode: str) -> None:
         raise ValueError("agy 仍在运行或无法读取进程表，请退出后重试")
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")
+
+
+def _is_recent(root: Path, sid: str) -> bool:
+    """10 分钟内有写入的会话文件视为可能仍在活跃，跳过残留列表、避免清理时误报失败。"""
+    paths = [root / "conversations" / f"{sid}{suffix}" for suffix in ag.CONVERSATION_SUFFIXES]
+    paths.append(root / "presence" / f"{sid}.lock")
+    cutoff = time.time() * 1000 - c.LIVE_WINDOW_MS
+    for path in paths:
+        if not ag._plain_path(path, root):
+            return True
+        try:
+            if path.stat().st_mtime * 1000 >= cutoff:
+                return True
+        except FileNotFoundError:
+            pass
+    return False
 
 
 def _require_inactive(root: Path, sid: str) -> None:

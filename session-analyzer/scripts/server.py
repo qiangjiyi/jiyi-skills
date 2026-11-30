@@ -184,6 +184,19 @@ def _close_running(key):
     return None
 
 
+def _cli_process_block(key, verb="清理"):
+    """命令行端（如 agy）进程仍在运行或进程表不可读时返回明确原因，避免被 _error 吞成通用报错。"""
+    spec = agent_registry.BY_KEY[key]
+    if not spec.process_markers:
+        return None
+    running = agent_registry.cli_processes_running(key)
+    if running is None:
+        return f"无法读取进程运行状态，已停止{verb}。"
+    if running:
+        return f"{spec.name} 正在运行，请先退出所有相关命令行进程后再{verb}。"
+    return None
+
+
 def _clean_one(key, close_apps):
     entry = {"agent": key}
     try:
@@ -198,6 +211,9 @@ def _clean_one(key, close_apps):
             if running:
                 return dict(entry, status="need_close", need_close=running,
                             reason="请先退出这些 App，再清理残留。")
+        cli_blocked = _cli_process_block(key, "清理")
+        if cli_blocked:
+            return dict(entry, status="error", reason=cli_blocked)
 
         collected = residue.collect_agent(key)
         checked = guard.check(key, collected["live_count"], collected["read_ok"])
@@ -252,6 +268,9 @@ def handle_delete(req):
             or sid not in [s["id"] for s in snapshot.get("cli_sessions", [])]):
         return 403, {"ok": False, "error": "不允许删除该会话。"}
     try:
+        cli_blocked = _cli_process_block(key, "删除")
+        if cli_blocked:
+            return 409, {"ok": False, "error": cli_blocked}
         collected = residue.collect_agent(key)
         current = [s for s in collected["cli_sessions"] if s["id"] == sid]
         if not current:
@@ -264,6 +283,10 @@ def handle_delete(req):
             failed = _close_running(key)
             if failed:
                 return 409, dict(failed, ok=False, error=failed["reason"])
+        if (key in ("zcode", "antigravity_cli")
+                or (key == "cursor" and not _session_touches_app(key, current[0]))):
+            if time.time() - (current[0].get("mtime") or 0) < CLI_ACTIVE_SECONDS:
+                return 409, {"ok": False, "error": "该会话最近 10 分钟内仍有活动（可能正在运行），暂不允许删除。"}
         result = residue.delete_cli_session(key, sid)
         after = residue.collect_agent(key)
         # 用户亲手删的会话，存活数下降是预期内的，更新基线免得下次清理被 guard 误拦。
@@ -285,6 +308,9 @@ def handle_delete_all(req):
     if not snapshot or key not in residue.CLI_DELETABLE:
         return 403, {"ok": False, "error": "不允许删除该 Agent 的会话。"}
     try:
+        cli_blocked = _cli_process_block(key, "删除")
+        if cli_blocked:
+            return 409, {"ok": False, "error": cli_blocked}
         # 只有列表里确实有「要退出 App 才能删」的会话时才替用户退出，命令行会话不惊动 App。
         if (req.get("close_apps") is True
                 and any(_session_touches_app(key, s) for s in snapshot.get("cli_sessions", []))):

@@ -43,6 +43,7 @@ class ServerV2Test(unittest.TestCase):
         self.check = self.patch(server.guard, "check", return_value={"ok": True, "reason": None, "previous_count": 5})
         self.record = self.patch(server.guard, "record")
         self.running = self.patch(server.agent_registry, "running_apps", return_value=[])
+        self.cli_running = self.patch(server.agent_registry, "cli_processes_running", return_value=False)
         self.host = self.patch(server.agent_registry, "host_info", return_value={"key": "zcode"})
         self.close = self.patch(server.close_agents, "close_one", return_value="closed")
         self.refresh = self.patch(server.agent_registry, "refresh_running")
@@ -211,7 +212,7 @@ class ServerV2Test(unittest.TestCase):
         self.assertEqual([r["status"] for r in body["results"]], ["error", "cleaned", "cleaned"])
 
     def test_delete_requires_cli_agent_and_snapshot_id(self):
-        for key, sid in (("zcode", "allowed"), ("claude", "new"), ("unknown", "allowed"), ([], "allowed"), ("claude", [])):
+        for key, sid in (("workbuddy", "allowed"), ("claude", "new"), ("unknown", "allowed"), ([], "allowed"), ("claude", [])):
             self.assertEqual(self.post("/delete", agent=key, session_id=sid)[0], 403)
         self.collect.assert_not_called()
         self.delete.assert_not_called()
@@ -228,6 +229,7 @@ class ServerV2Test(unittest.TestCase):
     def test_delete_all_cli_agents_and_preserve_startup_snapshot(self):
         self.add_agent("cursor")
         self.add_agent("antigravity")
+        self.add_agent("zcode")
         original = copy.deepcopy(self.data)
         for key in residue.CLI_DELETABLE:
             status, body = self.post("/delete", agent=key, session_id="allowed", mode="rm")
@@ -302,11 +304,36 @@ class ServerV2Test(unittest.TestCase):
         self.assertEqual(body["result"]["cleaned"], 1)
 
     def test_delete_all_rejects_non_cli_agents_and_unreadable(self):
-        for key in ("zcode", "unknown", []):
+        for key in ("workbuddy", "unknown", []):
             self.assertEqual(self.post("/delete-cli-all", agent=key)[0], 403)
         self.collect.assert_not_called()
         self.collected["read_ok"] = False
         self.assertEqual(self.post("/delete-cli-all", agent="claude")[0], 403)
+        self.delete.assert_not_called()
+
+    def test_cli_process_running_returns_clear_error_for_clean_and_delete(self):
+        self.cli_running.return_value = True
+        _, body = self.post("/clean", agent="antigravity_cli")
+        entry = body["results"][0]
+        self.assertEqual(entry["status"], "error")
+        self.assertIn("Antigravity CLI 正在运行", entry["reason"])
+        self.clean.assert_not_called()
+
+        status, body = self.post("/delete", agent="antigravity_cli", session_id="allowed")
+        self.assertEqual(status, 409)
+        self.assertIn("Antigravity CLI 正在运行", body["error"])
+        self.delete.assert_not_called()
+
+        status, body = self.post("/delete-cli-all", agent="antigravity_cli")
+        self.assertEqual(status, 409)
+        self.assertIn("Antigravity CLI 正在运行", body["error"])
+
+    def test_zcode_single_delete_rejects_recent_session_with_clear_error(self):
+        self.add_agent("zcode")
+        self.collected["cli_sessions"] = [{"id": "allowed", "mtime": int(server.time.time())}]
+        status, body = self.post("/delete", agent="zcode", session_id="allowed")
+        self.assertEqual(status, 409)
+        self.assertIn("10 分钟", body["error"])
         self.delete.assert_not_called()
 
     def test_delete_all_continues_after_failure_and_redacts(self):

@@ -263,8 +263,18 @@ def cli_processes_running(key: str, table: dict | None = None) -> bool | None:
     if table is None:
         return None
     me = os.getpid()
-    return any(any(m in cmd for m in spec.process_markers)
-               for pid, (_pp, cmd) in table.items() if pid != me)
+    for pid, (_pp, cmd) in table.items():
+        if pid == me or not cmd:
+            continue
+        parts = cmd.split(None, 1)
+        argv0 = os.path.basename(parts[0]) if parts else ""
+        # 同 detect_host：跳过 shell，只看程序路径而非参数文本，避免命令行参数里恰好提到目录名被误判
+        if argv0.lstrip("-") in _SHELLS:
+            continue
+        head = cmd.split(" -", 1)[0]
+        if any(m in head for m in spec.process_markers) or argv0 in spec.host_commands:
+            return True
+    return False
 
 
 def running_apps(key: str) -> list[str] | None:

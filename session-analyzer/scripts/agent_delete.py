@@ -375,7 +375,7 @@ _CODEX_DB_TARGETS = [
     ]),
     ("logs_2.sqlite", [("logs", "thread_id")]),
     ("goals_1.sqlite", [("thread_goals", "thread_id")]),
-    ("memories_1.sqlite", [("stage1_outputs", "thread_id")]),
+    # memories_1.sqlite（stage1_outputs）是从会话提取的记忆，按「记忆永远保留」不删。
     ("sqlite/codex-dev.db", [
         ("automation_runs", "thread_id"), ("inbox_items", "thread_id"),
         ("local_thread_catalog", "thread_id"), ("local_thread_catalog_scan_entries", "thread_id"),

@@ -557,6 +557,21 @@ class DeleteChainUITest(unittest.TestCase):
         # G2 未被清扫（重算失败，留给下次流程步骤补收）
         self.assertEqual(obj["pinned-thread-ids"], [G2])
 
+    def test_delete_keeps_codex_memories(self):
+        # 记忆永远保留：删会话不碰 memories_1.sqlite 里该会话提取出的记忆行
+        mem = self.home / ".codex" / "memories_1.sqlite"
+        con = sqlite3.connect(mem)
+        con.execute("CREATE TABLE stage1_outputs (thread_id TEXT, raw_memory TEXT)")
+        con.execute("INSERT INTO stage1_outputs VALUES (?, ?)", (G1, "记忆"))
+        con.commit()
+        con.close()
+        result = agent_delete.delete_codex_threads([G1])
+        self.assertEqual(result["db_rows"].get("state_5.sqlite:threads.id"), 1)
+        con = sqlite3.connect(mem)
+        rows = con.execute("SELECT thread_id FROM stage1_outputs").fetchall()
+        con.close()
+        self.assertEqual(rows, [(G1,)])
+
     def test_delete_skips_ui_when_app_running(self):
         with mock.patch.object(codex_ui_state, "app_running", return_value=True):
             result = agent_delete.delete_codex_threads([G1])

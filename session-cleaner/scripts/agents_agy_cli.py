@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import sqlite3
 import time
@@ -53,12 +54,38 @@ def _timestamp(value) -> int:
             return 0
 
 
-def _session(row: dict, paths: list[Path]) -> dict:
+def _path_latest_mtime(path: Path, root: Path) -> float:
+    """获取文件或目录内所有后代文件的最新 mtime；不安全或读不到时返回当前时间保守保护。"""
+    if not path.exists() and not path.is_symlink():
+        return 0.0
+    if not ag._plain_path(path, root):
+        return time.time()
+    try:
+        if not path.is_dir():
+            return path.stat().st_mtime
+        latest = 0.0
+        for cur, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs:
+                if (Path(cur) / name).is_symlink():
+                    return time.time()
+            for name in files:
+                child = Path(cur) / name
+                if child.is_symlink():
+                    return time.time()
+                latest = max(latest, child.stat().st_mtime)
+        return latest
+    except OSError:
+        return time.time()
+
+
+def _session(row: dict, paths: list[Path], root: Path | None = None) -> dict:
     cwd = _workspace(row)
     title = (row.get("title") or "").strip() or row.get("preview") or "(无标题会话)"
+    mtimes = [_timestamp(row.get("last_modified_time"))]
+    for path in paths:
+        mtimes.append(int(_path_latest_mtime(path, root)) if root is not None else c.mtime_of(path))
     return {"id": row["conversation_id"], "title": title, "cwd": cwd,
-            "mtime": max([_timestamp(row.get("last_modified_time"))]
-                         + [c.mtime_of(path) for path in paths]),
+            "mtime": max(mtimes),
             "size": sum(c.dir_size(path) for path in paths),
             "project_id": cwd or "(no-workspace)"}
 
@@ -101,7 +128,7 @@ def collect(home: Path = residue.HOME) -> dict:
         return residue.empty_collect(read_ok=False)
     live = {row["conversation_id"] for row in rows}
     result = residue.empty_collect()
-    result["cli_sessions"] = [_session(row, files.get(row["conversation_id"], [])) for row in rows]
+    result["cli_sessions"] = [_session(row, files.get(row["conversation_id"], []), root) for row in rows]
     result["live_count"] = len(live)
     result["live_size"] = sum(item["size"] for item in result["cli_sessions"])
     for sid, paths in files.items():
@@ -127,35 +154,37 @@ def _require_stopped(mode: str) -> None:
         raise ValueError("未知清理模式")
 
 
-def _is_recent(root: Path, sid: str) -> bool:
-    """10 分钟内有写入的会话文件视为可能仍在活跃，跳过残留列表、避免清理时误报失败。"""
+def _session_activity_paths(root: Path, sid: str) -> list[Path]:
     paths = [root / "conversations" / f"{sid}{suffix}" for suffix in ag.CONVERSATION_SUFFIXES]
     paths.append(root / "presence" / f"{sid}.lock")
-    cutoff = time.time() * 1000 - c.LIVE_WINDOW_MS
-    for path in paths:
+    paths.append(root / "annotations" / f"{sid}.pbtxt")
+    paths.append(root / "brain" / sid)
+    return paths
+
+
+def _is_recent(root: Path, sid: str) -> bool:
+    """10 分钟内有写入的会话文件或会话目录视为可能仍在活跃，跳过残留列表、避免清理时误报失败。"""
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    for path in _session_activity_paths(root, sid):
+        if not path.exists() and not path.is_symlink():
+            continue
         if not ag._plain_path(path, root):
             return True
-        try:
-            if path.stat().st_mtime * 1000 >= cutoff:
-                return True
-        except FileNotFoundError:
-            pass
+        if _path_latest_mtime(path, root) >= cutoff:
+            return True
     return False
 
 
 def _require_inactive(root: Path, sid: str) -> None:
-    # 单独检查 -wal/-shm，避免主库 mtime 陈旧但 WAL 正在更新时误删。
-    paths = [root / "conversations" / f"{sid}{suffix}" for suffix in ag.CONVERSATION_SUFFIXES]
-    paths.append(root / "presence" / f"{sid}.lock")
-    cutoff = time.time() * 1000 - c.LIVE_WINDOW_MS
-    for path in paths:
+    # 单独检查 -wal/-shm、锁文件与 brain/<sid> 会话目录，避免正在写入的会话被误删。
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    for path in _session_activity_paths(root, sid):
+        if not path.exists() and not path.is_symlink():
+            continue
         if not ag._plain_path(path, root):
             raise ValueError("会话路径不可安全访问")
-        try:
-            if path.stat().st_mtime * 1000 >= cutoff:
-                raise ValueError("会话在 10 分钟内有更新，请稍后重试")
-        except FileNotFoundError:
-            pass
+        if _path_latest_mtime(path, root) >= cutoff:
+            raise ValueError("会话在 10 分钟内有更新，请稍后重试")
 
 
 def clean(residues: list[dict], mode: str = "rm") -> dict:
@@ -226,9 +255,14 @@ def _delete_rows(db: Path, sid: str, result: dict) -> None:
         con.close()
 
 
-def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None) -> dict:
+def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None,
+                       allow_running: bool = False) -> dict:
     """重新读取索引验证主键；home 仅用于夹具注入，网页仍调用原来的两个参数。"""
-    _require_stopped(mode)
+    if allow_running:
+        if mode not in ("trash", "rm"):
+            raise ValueError("未知清理模式")
+    else:
+        _require_stopped(mode)
     root = Path(home) / ".gemini/antigravity-cli" if home is not None else ROOT
     state = collect(root.parent.parent)
     if not state["read_ok"] or session_id not in {item["id"] for item in state["cli_sessions"]}:

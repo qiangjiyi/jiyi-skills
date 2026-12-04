@@ -175,9 +175,11 @@ def clean_agent(key: str, residues: list[dict], mode: str = "rm") -> dict:
     return mod.clean(sub, todo, mode) if sub else mod.clean(todo, mode)
 
 
-def delete_cli_session(key: str, session_id: str, mode: str = "rm") -> dict:
+def delete_cli_session(key: str, session_id: str, mode: str = "rm", **kwargs) -> dict:
     if key not in CLI_DELETABLE:
         raise ValueError("该 Agent 不支持在网页上删除会话")
     mod, sub = _module(key)
     # 多 Agent 共用的 collector 模块（residue_misc）要带上子 key
-    return mod.delete_cli_session(sub, session_id, mode) if sub else mod.delete_cli_session(session_id, mode)
+    if sub:
+        return mod.delete_cli_session(sub, session_id, mode, **kwargs)
+    return mod.delete_cli_session(session_id, mode, **kwargs)

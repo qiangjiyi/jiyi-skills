@@ -2,12 +2,14 @@
 """session-cleaner 无界面自动「先收上下文再清理」引擎。
 
 执行顺序（fail-closed）：
-1. 通过 agent-autoloop 同步触发「共享上下文·收集」并等待完成（确保 raw 快照落盘、推进水位线 _since，
-   并由中台在后台异步触发 agy 整理入库）。收集失败则立刻中止，绝不盲删。
+1. 通过 agent-autoloop 同步触发「共享上下文·收集」并等待完成，随后同步等待关联的
+   「共享上下文·整理」完成（_wait_for_organize）；收集失败则立刻中止，整理失败或超时则保守跳过 agy 清理。
 2. 扫描各 Agent 并执行 Claude 全局项目配置安全清理（cleanup_claude_config.py）。
-3. 清理全部已安装 Agent 的「界面已删后的残留」（运行中的 App 与当前宿主自动跳过，不强杀）。
-4. 仅清理「界面没有删除能力」的会话（agy CLI / ZCode / Cursor 已归档与 CLI / Claude 命令行与已归档 btw /
-   Codex 命令行与侧栏不可见），严格跳过 10 分钟内活跃会话，绝不自动删除任何界面可删 Agent 的存活会话。
+3. 清理全部已安装 Agent 的「界面已删后的残留」：当前宿主绝不退出；非宿主桌面 App 探测无活跃会话/任务时
+   自动优雅退出后再清理（--dry-run 仅标注不退出），有活跃任务或退出失败则保守跳过。
+4. 仅清理「界面没有删除能力」的会话（agy CLI / ZCode / Cursor 已归档与 CLI/ACP/SDK / Claude 命令行与已归档 btw /
+   Codex 命令行与侧栏不可见），严格跳过 10 分钟内活跃会话与运行中任务；agy 进程运行中且前置整理正常时，
+   放行清理超过 10 分钟未更新的旧无界面会话；绝不自动删除任何界面可删 Agent 的存活会话。
 5. 输出简洁的 Markdown 或 JSON 清理报告。
 """
 import argparse
@@ -25,7 +27,10 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agent_common  # noqa: E402
 import agent_registry  # noqa: E402
+import agents_cursor  # noqa: E402
+import close_agents  # noqa: E402
 import guard  # noqa: E402
 import residue  # noqa: E402
 
@@ -236,10 +241,204 @@ def trigger_context_sync(timeout_sec: int = 90) -> dict:
     raise RuntimeError(f"等待「{COLLECT_RULE}」超过 {timeout_sec}s 未完成，已中止清理。")
 
 
+_ACTIVE_STATES = {"running", "queued", "starting", "preparing", "pending", "waiting", "active", "in_progress", "streaming"}
+
+
 def _session_touches_app(key: str, session: dict) -> bool:
     if key in {"antigravity", "codex"}:
         return True
     return key == "cursor" and str(session.get("project_id", "")).startswith("ide:")
+
+
+def _is_host_agent(key: str, host_key: str | None, ancestor_chain: list[str]) -> bool:
+    if key == host_key:
+        return True
+    spec = agent_registry.BY_KEY[key]
+    for app in spec.apps:
+        markers = (app.bundle_marker, *app.alternate_bundle_markers)
+        if any(m in cmd for m in markers for cmd in ancestor_chain):
+            return True
+    return False
+
+
+def _file_or_wal_recent(path: Path, cutoff: float) -> bool:
+    for candidate in (path, Path(str(path) + "-wal")):
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        if candidate.is_symlink():
+            return True
+        try:
+            if candidate.stat().st_mtime >= cutoff:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _dir_has_recent_write(root: Path, cutoff: float, max_depth: int = 4) -> bool:
+    if not root.exists() and not root.is_symlink():
+        return False
+    if root.is_symlink():
+        return True
+    try:
+        if root.is_file():
+            return root.stat().st_mtime >= cutoff
+    except OSError:
+        return True
+    stack = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < max_depth:
+                                stack.append((Path(entry.path), depth + 1))
+                        elif st.st_mtime >= cutoff:
+                            return True
+                    except OSError:
+                        return True
+        except OSError:
+            return True
+    return False
+
+
+def _t3code_has_active_runs(home: Path, cutoff: float) -> bool:
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    if not db.is_file():
+        return False
+    if _file_or_wal_recent(db, cutoff):
+        return True
+    con = agent_common.ro_connect(db)
+    if con is None:
+        return True
+    try:
+        for table in ("orchestration_v2_projection_runs", "orchestration_v2_projection_threads"):
+            if not agent_common.table_exists(con, table):
+                continue
+            cols = {row[1] for row in con.execute(f'PRAGMA table_info("{table}")')}
+            for col in ("state", "status"):
+                if col in cols:
+                    for (val,) in con.execute(f'SELECT "{col}" FROM "{table}" WHERE "{col}" IS NOT NULL'):
+                        if str(val).strip().lower() in _ACTIVE_STATES:
+                            return True
+            if "active_run_id" in cols:
+                row = con.execute(
+                    f'SELECT 1 FROM "{table}" WHERE active_run_id IS NOT NULL AND TRIM(active_run_id) != "" LIMIT 1'
+                ).fetchone()
+                if row:
+                    return True
+    except sqlite3.Error:
+        return True
+    finally:
+        con.close()
+    return False
+
+
+def _detect_agent_activity(key: str, now: float, collected: dict, home: Path | None = None) -> str | None:
+    """探测运行中的桌面 App 是否有活跃任务/会话；有活跃返回原因，无活跃返回 None。"""
+    base = home or HOME
+    cutoff = now - CLI_ACTIVE_SECONDS
+    support = base / "Library" / "Application Support"
+
+    for session in collected.get("cli_sessions") or []:
+        mtime = session.get("mtime") or 0
+        if session.get("active") or (mtime and now - mtime <= CLI_ACTIVE_SECONDS):
+            return "最近 10 分钟内存在活跃会话"
+
+    if key == "t3code":
+        if _t3code_has_active_runs(base, cutoff):
+            return "T3 Code 存在运行中任务或近期写入"
+        prov = base / ".t3" / "userdata" / "providers" / "antigravity"
+        if _dir_has_recent_write(prov, cutoff, max_depth=4):
+            return "T3 Code 内置 Provider 近期有写入"
+        return None
+
+    if key == "cursor":
+        dot = base / ".cursor"
+        if agents_cursor.sdk_has_active_tasks(dot, now):
+            return "Cursor SDK 存在运行中任务或近期写入"
+        gs = support / "Cursor" / "User" / "globalStorage"
+        if _file_or_wal_recent(gs / "state.vscdb", cutoff) or _file_or_wal_recent(gs / "conversation-search.db", cutoff):
+            return "Cursor IDE 会话库近期有写入"
+        for d in (dot / "chats", dot / "acp-sessions"):
+            if _dir_has_recent_write(d, cutoff, max_depth=3):
+                return "Cursor CLI/ACP 会话近期有写入"
+        projects = dot / "projects"
+        if projects.is_dir():
+            for td in projects.glob("*/agent-transcripts"):
+                if _dir_has_recent_write(td, cutoff, max_depth=3):
+                    return "Cursor 会话记录近期有写入"
+        return None
+
+    if key == "codex":
+        cx = base / ".codex"
+        for db in (cx / "sqlite" / "codex.db", cx / "thread_history_1.sqlite"):
+            if _file_or_wal_recent(db, cutoff):
+                return "Codex 数据库近期有写入"
+        if cx.is_dir():
+            for state_db in cx.glob("state_*.sqlite"):
+                if _file_or_wal_recent(state_db, cutoff):
+                    return "Codex 状态库近期有写入"
+        if _dir_has_recent_write(cx / "sessions", cutoff, max_depth=4):
+            return "Codex 会话目录近期有写入"
+        return None
+
+    if key == "antigravity":
+        ag = base / ".gemini" / "antigravity"
+        if _file_or_wal_recent(ag / "conversation_summaries.db", cutoff):
+            return "Antigravity 会话索引近期有写入"
+        for d in (ag / "conversations", ag / "brain", ag / "presence"):
+            if _dir_has_recent_write(d, cutoff, max_depth=3):
+                return "Antigravity 会话文件近期有写入"
+        return None
+
+    if key == "workbuddy":
+        wb = base / ".workbuddy"
+        if _file_or_wal_recent(wb / "workbuddy.db", cutoff):
+            return "WorkBuddy 数据库近期有写入"
+        for d in (wb / "projects", wb / "workspace" / "sessions"):
+            if _dir_has_recent_write(d, cutoff, max_depth=3):
+                return "WorkBuddy 会话目录近期有写入"
+        return None
+
+    if key == "doubao":
+        for d in (base / ".doubao" / "chats", support / "Doubao" / "sdk_storage"):
+            if _dir_has_recent_write(d, cutoff, max_depth=4):
+                return "豆包本地数据近期有写入"
+        return None
+
+    if key == "grok":
+        for d in (base / ".grokbot" / "attachment-staging", support / "Grok Bot"):
+            if _dir_has_recent_write(d, cutoff, max_depth=3):
+                return "Grok Bot 本地数据近期有写入"
+        return None
+
+    return None
+
+
+def _auto_quit_agent_apps(key: str, running: list[str]) -> tuple[bool, list[str]]:
+    """优雅退出指定 Agent 正在运行的桌面 App，返回 (是否全部已退出, 退出失败的 App 列表)。"""
+    spec = agent_registry.BY_KEY[key]
+    failed: list[str] = []
+    for app in spec.apps:
+        if app.display not in running:
+            continue
+        outcome = close_agents.graceful_quit_app(app, timeout=5.0, quiet=True)
+        if outcome == "failed":
+            failed.append(app.display)
+    if failed:
+        return False, failed
+    remaining = agent_registry.running_apps(key)
+    if remaining is None:
+        return False, list(running)
+    if remaining:
+        return False, remaining
+    return True, []
 
 
 def _cli_process_block(key: str, table):
@@ -307,19 +506,70 @@ def _prepare_claude(dry_run: bool, installed: bool) -> dict:
         return _run_claude_config_cleanup(str(snapshot), dry_run)
 
 
+def _has_deletable_app_sessions(key: str, sessions: list[dict], collected: dict, cli_block,
+                                now: float, skip_sync: bool, watermark: float | None) -> bool:
+    if not (sessions and key in AUTO_DELETE_SESSION_AGENTS and key in residue.CLI_DELETABLE):
+        return False
+    if cli_block or not collected["read_ok"] or (skip_sync and watermark is None):
+        return False
+    for session in sessions:
+        if not _session_touches_app(key, session):
+            continue
+        mtime = session.get("mtime") or 0
+        if skip_sync and (mtime <= 0 or mtime >= watermark):
+            continue
+        if session.get("active") or now - mtime <= CLI_ACTIVE_SECONDS:
+            continue
+        return True
+    return False
+
+
 def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool, mode: str,
-                       now: float, skip_sync: bool, watermark: float | None) -> None:
+                       now: float, skip_sync: bool, watermark: float | None,
+                       *, is_host: bool = False, allow_running_cli_sessions: bool = False) -> None:
     collected = residue.collect_agent(key)
     checked = guard.check(key, collected["live_count"], collected["read_ok"])
     notes = entry["skipped_reasons"]
     todo = [r for r in collected["residues"] if not r.get("report_only")]
+    sessions = collected.get("cli_sessions") or []
     update_baseline = False
 
+    session_cli_block = None if allow_running_cli_sessions else cli_block
+    effective_running = running
+    app_skip_note: str | None = None
+    needs_app_exit = bool(todo) or _has_deletable_app_sessions(
+        key, sessions, collected, session_cli_block, now, skip_sync, watermark
+    )
+
+    if isinstance(running, list) and running and needs_app_exit:
+        app_names = ", ".join(running)
+        if is_host:
+            app_skip_note = f"当前宿主 {app_names} 运行中，已保护跳过"
+        else:
+            activity = _detect_agent_activity(key, now, collected, HOME)
+            if activity:
+                app_skip_note = f"检测到活跃会话/任务，已跳过（{app_names}）"
+            elif dry_run:
+                notes.append(f"无活跃任务，正式执行时将自动退出 {app_names} 并清理")
+                effective_running = []
+            else:
+                quit_ok, failed_apps = _auto_quit_agent_apps(key, running)
+                if quit_ok:
+                    notes.append(f"无活跃任务，已自动退出 {app_names} 并清理")
+                    effective_running = []
+                else:
+                    fail_names = ", ".join(failed_apps or running)
+                    app_skip_note = f"无活跃任务，自动退出 {fail_names} 失败，已跳过"
+
     if todo:
-        if running is None:
+        if effective_running is None:
             notes.append("无法读取 App 运行状态（跳过残留）")
-        elif running:
-            notes.append(f"需先退出 {', '.join(running)}（{len(todo)} 条残留）")
+        elif effective_running:
+            if app_skip_note:
+                if app_skip_note not in notes:
+                    notes.append(app_skip_note)
+            else:
+                notes.append(f"需先退出 {', '.join(effective_running)}（{len(todo)} 条残留）")
         elif cli_block:
             notes.append(f"{cli_block}（{len(todo)} 条残留）")
         elif not checked["ok"]:
@@ -340,11 +590,10 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                 entry["failed"] += len(res.get("failed", []))
                 update_baseline = not res.get("failed")
 
-    sessions = collected.get("cli_sessions") or []
     deleted_any = False
     if sessions and key in AUTO_DELETE_SESSION_AGENTS and key in residue.CLI_DELETABLE:
-        if cli_block:
-            notes.append(f"{cli_block}（{len(sessions)} 个无界面会话）")
+        if session_cli_block:
+            notes.append(f"{session_cli_block}（{len(sessions)} 个无界面会话）")
         elif not collected["read_ok"]:
             notes.append("读不到存活集合（跳过无界面会话）")
         elif skip_sync and watermark is None:
@@ -357,10 +606,10 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                 if skip_sync and (mtime <= 0 or mtime >= watermark):
                     uncollected += 1
                     continue
-                if now - mtime <= CLI_ACTIVE_SECONDS:
+                if session.get("active") or now - mtime <= CLI_ACTIVE_SECONDS:
                     active += 1
                     continue
-                if _session_touches_app(key, session) and running != []:
+                if _session_touches_app(key, session) and effective_running != []:
                     need_close += 1
                     continue
                 if dry_run:
@@ -368,7 +617,10 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                     entry["bytes_freed"] += int(session.get("size") or 0)
                     continue
                 try:
-                    res = residue.delete_cli_session(key, session["id"], mode=mode)
+                    if allow_running_cli_sessions:
+                        res = residue.delete_cli_session(key, session["id"], mode=mode, allow_running=True)
+                    else:
+                        res = residue.delete_cli_session(key, session["id"], mode=mode)
                 except Exception as exc:
                     entry["failed"] += 1
                     delete_errors.add(type(exc).__name__)
@@ -389,8 +641,12 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
             if active:
                 notes.append(f"{active} 个 10 分钟内活跃会话已保护")
             if need_close:
-                app_names = ", ".join(running or [agent_registry.BY_KEY[key].name])
-                notes.append(f"{need_close} 个需退出 {app_names} 后清理")
+                if app_skip_note:
+                    if app_skip_note not in notes:
+                        notes.append(app_skip_note)
+                else:
+                    app_names = ", ".join(effective_running or [agent_registry.BY_KEY[key].name])
+                    notes.append(f"{need_close} 个需退出 {app_names} 后清理")
             if uncollected:
                 notes.append(f"{uncollected} 个会话水位线之后有改动或时间不明，未收集，已保护")
 
@@ -438,7 +694,9 @@ def run_clean(dry_run: bool = False, skip_sync: bool = False, *, mode: str = "rm
 
     # 报告门禁共用一次快照，各删除器保留执行前的实时校验。
     table = agent_registry._ps_table()
-    report["host"] = agent_registry.host_info(agent_registry.ancestor_commands(table=table))
+    chain = agent_registry.ancestor_commands(table=table)
+    report["host"] = agent_registry.host_info(chain)
+    host_key = report["host"].get("key")
     now = time.time()
     for spec in installed:
         key = spec.key
@@ -453,12 +711,21 @@ def run_clean(dry_run: bool = False, skip_sync: bool = False, *, mode: str = "rm
         }
 
         running = agent_registry.running_apps(key, table)
+        is_host = _is_host_agent(key, host_key, chain)
+        cli_running = agent_registry.cli_processes_running(key, table) if spec.process_markers else False
         cli_block = _cli_process_block(key, table)
         organize_block = report["sync"].get("organize_skip_reason") if key == "antigravity_cli" else None
         if organize_block:
             cli_block = organize_block
+        # agy 进程运行中且前置中台整理未报错/未超时时，放行超过 10 分钟未更新的旧无界面会话
+        allow_running_cli_sessions = (
+            key == "antigravity_cli" and cli_running is True and not organize_block
+        )
         try:
-            _clean_agent_entry(key, entry, running, cli_block, dry_run, mode, now, skip_sync, watermark)
+            _clean_agent_entry(
+                key, entry, running, cli_block, dry_run, mode, now, skip_sync, watermark,
+                is_host=is_host, allow_running_cli_sessions=allow_running_cli_sessions,
+            )
         except Exception as exc:
             entry["failed"] += 1
             entry["skipped_reasons"].append(f"会话状态读取或更新失败（{type(exc).__name__}）")
@@ -471,8 +738,9 @@ def run_clean(dry_run: bool = False, skip_sync: bool = False, *, mode: str = "rm
         report["totals"]["residues_cleaned"] += entry["residues_cleaned"]
         report["totals"]["sessions_deleted"] += entry["sessions_deleted"]
         report["totals"]["bytes_freed"] += entry["bytes_freed"]
-        if entry["skipped_reasons"]:
-            report["totals"]["skipped_agents"].append(f"{spec.name}（{'；'.join(entry['skipped_reasons'])}）")
+        skipped_only = [r for r in entry["skipped_reasons"] if "已自动退出" not in r]
+        if skipped_only:
+            report["totals"]["skipped_agents"].append(f"{spec.name}（{'；'.join(skipped_only)}）")
         report["agents"].append(entry)
 
     return report

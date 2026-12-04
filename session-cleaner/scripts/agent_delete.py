@@ -144,7 +144,7 @@ def prune_roots() -> dict:
         "zcode": [zc / "artifacts", zc / "exec", zc / "image-cache", zc / "agents", zc / "rollout"],
         # 新增 Agent：只收会话数据子树里的空目录
         "workbuddy": [wb / "projects", wb / "file-history", wb / "workspace" / "sessions"],
-        "cursor": [HOME / ".cursor" / "chats"],
+        "cursor": [HOME / ".cursor" / "chats", HOME / ".cursor" / "acp-sessions"],
         "doubao": [HOME / ".doubao" / "chats"],
     }
 

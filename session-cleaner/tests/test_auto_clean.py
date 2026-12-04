@@ -209,6 +209,7 @@ class TestCleanupReport(unittest.TestCase):
         self.sync = stack.enter_context(patch.object(auto_clean, "trigger_context_sync", return_value={"ok": True}))
         self.ps = stack.enter_context(patch.object(auto_clean.agent_registry, "_ps_table", return_value={}))
         stack.enter_context(patch.object(auto_clean.time, "time", return_value=2000))
+        stack.enter_context(patch.object(auto_clean, "HOME", self.home))
         stack.enter_context(patch.object(auto_clean, "CONTEXT_STATE", self.home / "context_state.json"))
         self.guards = stack.enter_context(patch.object(auto_clean.guard, "record"))
         stack.enter_context(patch.object(auto_clean.guard, "check", return_value={"ok": True}))
@@ -354,18 +355,182 @@ class TestCleanupReport(unittest.TestCase):
         self.delete.assert_called_once_with("antigravity_cli", "older", mode="rm")
         self.assertIn("1 个 10 分钟内活跃会话已保护", auto_clean.render_markdown(report))
 
-    def test_running_chatgpt_protects_codex_exec_session(self):
+    def test_running_chatgpt_with_active_task_skips_and_marks_reason(self):
         self.agents = {"codex"}
         self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
             {"id": "exec", "mtime": 100, "size": 1, "project_id": None},
         ]}
+        # 模拟 ~/.codex/sqlite/codex.db-wal 最近 10 分钟有写入
+        wal = self.home / ".codex" / "sqlite" / "codex.db-wal"
+        wal.parent.mkdir(parents=True, exist_ok=True)
+        wal.write_bytes(b"wal")
+        os.utime(wal, (1950, 1950))
         self.delete.side_effect = ValueError
-        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["ChatGPT"]):
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["ChatGPT"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
             entry = auto_clean.run_clean()["agents"][0]
+        auto_quit.assert_not_called()
         self.delete.assert_not_called()
         self.assertEqual(entry["sessions_deleted"], 0)
         self.assertEqual(entry["failed"], 0)
-        self.assertIn("1 个需退出 ChatGPT 后清理", entry["skipped_reasons"])
+        self.assertIn("检测到活跃会话/任务，已跳过（ChatGPT）", entry["skipped_reasons"])
+
+    def test_running_non_host_app_without_activity_auto_quits_and_cleans(self):
+        self.agents = {"codex"}
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "exec", "mtime": 100, "size": 12, "project_id": None},
+        ]}
+        self.delete.return_value = {"cleaned": 1, "freed": 12, "failed": []}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["ChatGPT"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps", return_value=(True, [])) as auto_quit:
+            report = auto_clean.run_clean()
+        auto_quit.assert_called_once_with("codex", ["ChatGPT"])
+        self.delete.assert_called_once_with("codex", "exec", mode="rm")
+        entry = report["agents"][0]
+        self.assertEqual(entry["sessions_deleted"], 1)
+        self.assertIn("无活跃任务，已自动退出 ChatGPT 并清理", entry["skipped_reasons"])
+        self.assertEqual(report["totals"]["skipped_agents"], [])
+
+    def test_running_non_host_app_dry_run_does_not_quit(self):
+        self.agents = {"codex"}
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "exec", "mtime": 100, "size": 12, "project_id": None},
+        ]}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["ChatGPT"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
+            report = auto_clean.run_clean(dry_run=True)
+        auto_quit.assert_not_called()
+        self.delete.assert_not_called()
+        entry = report["agents"][0]
+        self.assertEqual(entry["sessions_deleted"], 1)
+        self.assertIn("无活跃任务，正式执行时将自动退出 ChatGPT 并清理", entry["skipped_reasons"])
+
+    def test_running_non_host_app_quit_failure_skips_conservatively(self):
+        self.agents = {"cursor"}
+        entries = [residue.make("cursor", "dead", "satellite", "dead", 99, True,
+                                residue.path_target(self.home / "dead"))]
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["Cursor"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps", return_value=(False, ["Cursor"])):
+            entry = auto_clean.run_clean()["agents"][0]
+        self.clean.assert_not_called()
+        self.assertEqual(entry["residues_cleaned"], 0)
+        self.assertIn("无活跃任务，自动退出 Cursor 失败，已跳过", entry["skipped_reasons"])
+
+    def test_host_app_is_never_quit_even_without_activity(self):
+        self.agents = {"t3code"}
+        entries = [residue.make("t3code", "dead", "log", "logs/x.log", 99, True,
+                                residue.path_target(self.home / "x.log"))]
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["T3 Code"]), \
+             patch.object(auto_clean.agent_registry, "ancestor_commands",
+                          return_value=["/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
+            entry = auto_clean.run_clean()["agents"][0]
+        auto_quit.assert_not_called()
+        self.clean.assert_not_called()
+        self.assertIn("当前宿主 T3 Code 运行中，已保护跳过", entry["skipped_reasons"])
+
+    def test_t3code_active_run_in_state_db_prevents_auto_quit(self):
+        self.agents = {"t3code"}
+        db = self.home / ".t3" / "userdata" / "statev2.sqlite"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, state TEXT)")
+            con.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 'running')")
+        os.utime(db, (100, 100))
+        entries = [residue.make("t3code", "dead", "log", "logs/x.log", 99, True,
+                                residue.path_target(self.home / "x.log"))]
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["T3 Code"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
+            entry = auto_clean.run_clean()["agents"][0]
+        auto_quit.assert_not_called()
+        self.clean.assert_not_called()
+        self.assertIn("检测到活跃会话/任务，已跳过（T3 Code）", entry["skipped_reasons"])
+
+    def test_running_agy_cli_allows_old_sessions_when_organize_ok(self):
+        self.agents = {"antigravity_cli"}
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "recent", "mtime": 1500, "size": 5},
+            {"id": "stale", "mtime": 100, "size": 20},
+        ]}
+        self.delete.return_value = {"cleaned": 1, "freed": 20, "failed": []}
+        with patch.object(auto_clean.agent_registry, "cli_processes_running", return_value=True):
+            report = auto_clean.run_clean()
+        self.delete.assert_called_once_with("antigravity_cli", "stale", mode="rm", allow_running=True)
+        entry = report["agents"][0]
+        self.assertEqual(entry["sessions_deleted"], 1)
+        self.assertIn("1 个 10 分钟内活跃会话已保护", entry["skipped_reasons"])
+
+    def test_running_agy_cli_still_blocked_when_organize_failed(self):
+        self.agents = {"antigravity_cli"}
+        self.sync.return_value["organize_skip_reason"] = "中台整理失败（run=12）"
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "stale", "mtime": 100, "size": 20},
+        ]}
+        with patch.object(auto_clean.agent_registry, "cli_processes_running", return_value=True):
+            entry = auto_clean.run_clean()["agents"][0]
+        self.delete.assert_not_called()
+        self.assertEqual(entry["sessions_deleted"], 0)
+        self.assertTrue(any("中台整理失败" in r for r in entry["skipped_reasons"]))
+
+    def test_cursor_sdk_active_run_prevents_auto_quit(self):
+        self.agents = {"cursor"}
+        store = self.home / ".cursor" / "projects" / "enc" / "sdk-agent-store" / "ws1"
+        store.mkdir(parents=True, exist_ok=True)
+        db = store / "index.db"
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("CREATE TABLE agents (agent_id TEXT, status TEXT, active_run_id TEXT, updated_at INTEGER)")
+            con.execute("INSERT INTO agents VALUES ('a1', 'idle', 'run-1', 100)")
+        os.utime(db, (100, 100))
+        entries = [residue.make("cursor", "dead", "satellite", "dead", 99, True,
+                                residue.path_target(self.home / "dead"))]
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["Cursor"]), \
+             patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
+            entry = auto_clean.run_clean()["agents"][0]
+        auto_quit.assert_not_called()
+        self.clean.assert_not_called()
+        self.assertIn("检测到活跃会话/任务，已跳过（Cursor）", entry["skipped_reasons"])
+
+    def test_agy_cli_delete_allow_running_protects_recent_brain_dir(self):
+        import agents_agy_cli
+
+        root = self.home / ".gemini" / "antigravity-cli"
+        db = root / "conversation_summaries.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        old_sid = "11111111-1111-4111-8111-111111111111"
+        active_sid = "22222222-2222-4222-8222-222222222222"
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time INTEGER)"
+            )
+            con.executemany("INSERT INTO conversation_summaries VALUES (?, ?, '', '[]', ?)", [
+                (old_sid, "old", 100),
+                (active_sid, "active", 100),
+            ])
+        for sid in (old_sid, active_sid):
+            conv = root / "conversations" / f"{sid}.pb"
+            conv.parent.mkdir(parents=True, exist_ok=True)
+            conv.write_bytes(b"pb")
+            os.utime(conv, (100, 100))
+            brain_file = root / "brain" / sid / "note.md"
+            brain_file.parent.mkdir(parents=True, exist_ok=True)
+            brain_file.write_text("hi", encoding="utf-8")
+            os.utime(brain_file, (100, 100))
+            os.utime(brain_file.parent, (100, 100))
+        # 刷新 active_sid 的 brain 目录内文件为最新时间
+        os.utime(root / "brain" / active_sid / "note.md", None)
+
+        with patch.object(agents_agy_cli.agent_registry, "cli_processes_running", return_value=True):
+            with self.assertRaises(ValueError):
+                agents_agy_cli.delete_cli_session(active_sid, "rm", home=self.home, allow_running=True)
+            res = agents_agy_cli.delete_cli_session(old_sid, "rm", home=self.home, allow_running=True)
+        self.assertEqual(res["failed"], [])
+        self.assertFalse((root / "conversations" / f"{old_sid}.pb").exists())
+        self.assertTrue((root / "conversations" / f"{active_sid}.pb").exists())
 
     def test_organize_failure_skips_only_agy(self):
         self.agents.add("antigravity_cli")

@@ -520,6 +520,158 @@ class MiscTests(unittest.TestCase):
         self.assertEqual(self.collect("cursor")["residues"], [])
         self.assertFalse(chat.parent.exists())
 
+    def test_cursor_acp_sessions_scanned_protected_and_deleted_while_ide_running(self):
+        self.cursor()
+        acp_old = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        acp_live = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        old_dir = self.dot / "acp-sessions" / acp_old
+        live_dir = self.dot / "acp-sessions" / acp_live
+        write(old_dir / "meta.json", json.dumps({"schemaVersion": 1, "cwd": "/repo/acp"}))
+        write(live_dir / "meta.json", json.dumps({"schemaVersion": 1, "cwd": "/repo/acp"}))
+        old_transcript = self.dot / "projects" / "enc" / "agent-transcripts" / acp_old
+        write(old_transcript / f"{acp_old}.jsonl", json.dumps({
+            "role": "user", "message": {"content": [{"type": "text", "text": "hello acp"}]},
+        }))
+        age(self.home)
+        # 仅刷新 live_dir 内文件 mtime，模拟正在活跃的 ACP 会话
+        os.utime(live_dir / "meta.json", None)
+
+        out = self.collect("cursor")
+        acp_sessions = {s["id"]: s for s in out["cli_sessions"] if s["project_id"].startswith("acp:")}
+        self.assertEqual(set(acp_sessions), {acp_old, acp_live})
+        self.assertEqual(acp_sessions[acp_old]["project_id"], "acp:/repo/acp")
+        self.assertIn("hello acp", acp_sessions[acp_old]["title"])
+
+        # agents_cursor.scan 同样能扫到 ACP 会话
+        with mock.patch.object(agent_registry, "is_installed", return_value=True):
+            scanned = agents_cursor.scan(dot=self.dot, user=self.gs.parent)
+        self.assertIn("acp:/repo/acp", {p["id"] for p in scanned["projects"]})
+
+        # 活跃 ACP 会话被拒绝删除
+        with self.assertRaises(ValueError):
+            misc.delete_cli_session("cursor", acp_live, "rm", home=self.home)
+        self.assertTrue(live_dir.exists())
+
+        # 旧 ACP 会话即使 Cursor IDE 运行中也允许删除
+        with mock.patch.object(agent_registry, "running_apps", return_value=["Cursor"]):
+            result = misc.delete_cli_session("cursor", acp_old, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertFalse(old_dir.exists())
+        self.assertFalse(old_transcript.exists())
+        self.assertTrue(live_dir.exists())
+
+    def _make_sdk_store(self, encoded="enc-cwd", ws_hash="ws123"):
+        store = self.dot / "projects" / encoded / "sdk-agent-store" / ws_hash
+        db = store / "index.db"
+        con = database(db, """
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY,
+                workspace_ref TEXT,
+                status TEXT,
+                active_run_id TEXT,
+                name TEXT,
+                created_at INTEGER,
+                updated_at INTEGER
+            );
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                agent_id TEXT,
+                status TEXT
+            );
+            CREATE TABLE run_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT,
+                payload TEXT
+            );
+        """)
+        return store, db, con
+
+    def test_cursor_sdk_agent_store_scan_protect_and_delete(self):
+        self.cursor()
+        store, db, con = self._make_sdk_store()
+        sdk_old = "12121212-1212-4121-8121-121212121212"
+        sdk_active_run = "34343434-3434-4343-8343-343434343434"
+        sdk_running_status = "56565656-5656-4565-8565-565656565656"
+        sdk_recent_wal = "78787878-7878-4787-8787-787878787878"
+        con.executemany("INSERT INTO agents VALUES (?,?,?,?,?,?,?)", [
+            (sdk_old, "file:///repo/sdk", "idle", "", "旧 SDK 会话", OLD_MS, OLD_MS),
+            (sdk_active_run, "file:///repo/sdk", "idle", "run-live", "有 active_run_id", OLD_MS, OLD_MS),
+            (sdk_running_status, "file:///repo/sdk", "running", None, "运行态 status", OLD_MS, OLD_MS),
+            (sdk_recent_wal, "file:///repo/sdk", "idle", None, "WAL 近期更新", OLD_MS, OLD_MS),
+        ])
+        con.executemany("INSERT INTO runs VALUES (?,?,?)", [
+            ("run-old", sdk_old, "completed"),
+            ("run-live", sdk_active_run, "completed"),
+        ])
+        con.executemany("INSERT INTO run_events(run_id, payload) VALUES (?,?)", [
+            ("run-old", "ev1"),
+            ("run-live", "ev2"),
+        ])
+        con.commit()
+        con.close()
+
+        for aid in (sdk_old, sdk_active_run, sdk_running_status, sdk_recent_wal):
+            write(store / "agents" / aid / "store.db", "db")
+            write(store / "agents" / aid / "store.db-wal", "wal")
+            write(store / "agents" / aid / "store.db-shm", "shm")
+        age(self.home)
+        os.utime(store / "agents" / sdk_recent_wal / "store.db-wal", None)
+
+        self.assertTrue(agents_cursor.sdk_has_active_tasks(self.dot))
+        out = self.collect("cursor")
+        sdk_sessions = {s["id"]: s for s in out["cli_sessions"] if s["project_id"].startswith("sdk:")}
+        self.assertEqual(set(sdk_sessions), {sdk_old, sdk_active_run, sdk_running_status, sdk_recent_wal})
+        self.assertEqual(sdk_sessions[sdk_old]["project_id"], "sdk:enc-cwd/ws123")
+        self.assertFalse(sdk_sessions[sdk_old].get("active"))
+        self.assertTrue(sdk_sessions[sdk_active_run].get("active"))
+        self.assertTrue(sdk_sessions[sdk_running_status].get("active"))
+        self.assertTrue(sdk_sessions[sdk_recent_wal].get("active"))
+
+        # 三个活跃 SDK 会话均严格拒绝删除
+        for protected_id in (sdk_active_run, sdk_running_status, sdk_recent_wal):
+            with self.assertRaises(ValueError):
+                misc.delete_cli_session("cursor", protected_id, "rm", home=self.home)
+            self.assertTrue((store / "agents" / protected_id).exists())
+
+        # 旧 SDK 会话即使 Cursor IDE 运行中也允许删除，并同时清掉目录与三张表记录
+        with mock.patch.object(agent_registry, "running_apps", return_value=["Cursor"]):
+            result = misc.delete_cli_session("cursor", sdk_old, "rm", home=self.home)
+        self.assertEqual(result["failed"], [])
+        self.assertFalse((store / "agents" / sdk_old).exists())
+        self.assertEqual(query(db, f"SELECT agent_id FROM agents WHERE agent_id='{sdk_old}'"), [])
+        self.assertEqual(query(db, f"SELECT run_id FROM runs WHERE agent_id='{sdk_old}'"), [])
+        self.assertEqual(query(db, "SELECT run_id FROM run_events WHERE run_id='run-old'"), [])
+        # 同库中其他 agent 数据保持完整
+        self.assertEqual(len(query(db, "SELECT agent_id FROM agents")), 3)
+        self.assertEqual(query(db, "SELECT run_id FROM run_events WHERE run_id='run-live'"), [("run-live",)])
+
+    def test_cursor_sdk_index_db_lock_skips_without_corrupting(self):
+        self.cursor()
+        store, db, con = self._make_sdk_store()
+        sdk_old = "90909090-9090-4909-8909-909090909090"
+        con.execute("INSERT INTO agents VALUES (?,?,?,?,?,?,?)",
+                    (sdk_old, "file:///repo/sdk", "idle", "", "被锁测试", OLD_MS, OLD_MS))
+        con.execute("INSERT INTO runs VALUES ('r1', ?, 'completed')", (sdk_old,))
+        con.execute("INSERT INTO run_events(run_id, payload) VALUES ('r1', 'e1')")
+        con.commit()
+        con.close()
+        write(store / "agents" / sdk_old / "store.db", "db")
+        age(self.home)
+
+        # 另一连接持有写锁，触发 BEGIN IMMEDIATE 锁冲突
+        locker = sqlite3.connect(db)
+        self.addCleanup(locker.close)
+        locker.execute("BEGIN EXCLUSIVE")
+        real_connect = sqlite3.connect
+        with mock.patch.object(agents_cursor.sqlite3, "connect",
+                               side_effect=lambda p, timeout=3, **kw: real_connect(p, timeout=0.05, **kw)):
+            result = misc.delete_cli_session("cursor", sdk_old, "rm", home=self.home)
+        locker.rollback()
+
+        self.assertTrue(result["failed"])
+        self.assertTrue((store / "agents" / sdk_old / "store.db").exists())
+        self.assertEqual(query(db, f"SELECT agent_id FROM agents WHERE agent_id='{sdk_old}'"), [(sdk_old,)])
+
     def cloud(self, key):
         support = self.home / "Library" / "Application Support"
         if key == "doubao":

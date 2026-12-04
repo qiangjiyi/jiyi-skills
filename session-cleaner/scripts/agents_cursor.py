@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Cursor 会话扫描与删除（IDE Agent/Composer + cursor-agent CLI）。
+"""Cursor 会话扫描与删除（IDE Agent/Composer + cursor-agent CLI / ACP / SDK）。
 
-数据布局（2026-11 实测）：
+数据布局（2026-12 实测）：
 IDE（~/Library/Application Support/Cursor/User/globalStorage/）：
 - state.vscdb：composerHeaders 表（侧栏列表：composerId/workspaceId/isArchived/isSubagent/value），
   cursorDiskKV 里按会话 id 命名的键：composerData:<cid>、bubbleId:<cid>:<bid>、
@@ -11,15 +11,19 @@ IDE（~/Library/Application Support/Cursor/User/globalStorage/）：
 - conversation-search.db：会话搜索索引（conversations + conversation_fts + candidates）。
 - workspaceStorage/<workspaceId>/workspace.json：工作区 → 文件夹映射。
 CLI（~/.cursor/chats/<md5(cwd)>/<chatId>/{store.db,meta.json}）。
-两者的对话记录：~/.cursor/projects/<编码 cwd>/agent-transcripts/<id>/。
+ACP（~/.cursor/acp-sessions/<uuid>/meta.json）。
+SDK（~/.cursor/projects/<编码 cwd>/sdk-agent-store/<ws-hash>/{index.db,agents/<agent_id>/store.db*}）。
+对话记录：~/.cursor/projects/<编码 cwd>/agent-transcripts/<id>/。
 记忆/配置（rules、skills-cursor、mcp.json、projects/*/mcp-auth.json）永不触碰。
 
 运行门禁：IDE 运行时缓存会话并回写 state.vscdb → 删 IDE 会话前必须退出 Cursor；
-CLI 会话最近 10 分钟有更新的拒绝删除（可能正在运行）。
+CLI / ACP / SDK 会话最近 10 分钟有更新或存在运行中任务（active_run_id/running）的拒绝删除。
 """
 from __future__ import annotations
 
+import datetime
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -35,12 +39,146 @@ USER = agent_registry.APP_SUPPORT / "Cursor" / "User"
 KV_PREFIXES = ("composerData", "bubbleId", "checkpointId", "composerConvHeaders",
                "composerTranscriptHeightTail", "composerRootWriterDiagnostic",
                "ofsContent", "composerDraft")
+SDK_ACTIVE_STATUSES = {
+    "running", "active", "in_progress", "pending", "queued", "streaming", "starting", "waiting",
+}
 
 
 def _paths(dot: Path, user: Path) -> dict:
     gs = user / "globalStorage"
-    return {"state": gs / "state.vscdb", "search": gs / "conversation-search.db",
-            "ws": user / "workspaceStorage", "chats": dot / "chats", "projects": dot / "projects"}
+    return {
+        "state": gs / "state.vscdb",
+        "search": gs / "conversation-search.db",
+        "ws": user / "workspaceStorage",
+        "chats": dot / "chats",
+        "acp": dot / "acp-sessions",
+        "projects": dot / "projects",
+    }
+
+
+def _is_safe_id(val: object) -> bool:
+    return (
+        isinstance(val, str)
+        and bool(val)
+        and "/" not in val
+        and "\\" not in val
+        and "\x00" not in val
+        and val not in (".", "..")
+    )
+
+
+def _parse_ts(val: object) -> int:
+    if val is None or val == "":
+        return 0
+    try:
+        num = float(val)
+        while num > 100_000_000_000:
+            num /= 1000.0
+        return int(num) if num > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        try:
+            dt = datetime.datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+            return int(dt.timestamp())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def _dir_latest_mtime(path: Path) -> float:
+    """递归获取路径及所有后代文件（含 -wal/-shm）的最新 mtime；读不到时返回当前时间保守保护。"""
+    if not path.exists() and not path.is_symlink():
+        return 0.0
+    try:
+        if path.is_symlink():
+            return time.time()
+        latest = path.stat().st_mtime
+        if path.is_dir():
+            for root, dirs, files in os.walk(path, followlinks=False):
+                for name in dirs + files:
+                    child = Path(root) / name
+                    if child.is_symlink():
+                        return time.time()
+                    latest = max(latest, child.stat().st_mtime)
+        return latest
+    except OSError:
+        return time.time()
+
+
+def _workspace_ref_to_cwd(workspace_ref: object, fallback: str = "") -> str:
+    if not isinstance(workspace_ref, str) or not workspace_ref.strip():
+        return fallback
+    ref = workspace_ref.strip()
+    if ref.startswith("file://"):
+        return unquote(urlparse(ref).path) or fallback
+    return ref
+
+
+def _sdk_running_agent_ids(con: sqlite3.Connection) -> set[str]:
+    active: set[str] = set()
+    if not c.table_exists(con, "runs"):
+        return active
+    cols = {row[1] for row in con.execute('PRAGMA table_info("runs")')}
+    if not {"agent_id", "status"} <= cols:
+        return active
+    for agent_id, status in con.execute("SELECT agent_id, status FROM runs"):
+        if isinstance(agent_id, str) and str(status or "").strip().lower() in SDK_ACTIVE_STATUSES:
+            active.add(agent_id)
+    return active
+
+
+def _sdk_row_active(row: dict, agent_dir: Path | None, cutoff: float,
+                    running_agents: set[str] | None = None) -> bool:
+    if str(row.get("active_run_id") or "").strip():
+        return True
+    if str(row.get("status") or "").strip().lower() in SDK_ACTIVE_STATUSES:
+        return True
+    if running_agents and row.get("agent_id") in running_agents:
+        return True
+    ts = max(_parse_ts(row.get("updated_at")), _parse_ts(row.get("created_at")))
+    if ts >= cutoff:
+        return True
+    if agent_dir is not None and agent_dir.exists() and _dir_latest_mtime(agent_dir) >= cutoff:
+        return True
+    return False
+
+
+def sdk_has_active_tasks(dot: Path = DOT, now: float | None = None) -> bool:
+    """探测 Cursor sdk-agent-store 是否存在运行中或最近 10 分钟活跃的 SDK 任务。"""
+    projects = dot / "projects"
+    if not projects.is_dir():
+        return False
+    cutoff = (time.time() if now is None else now) - c.LIVE_WINDOW_MS / 1000
+    for store_dir in projects.glob("*/sdk-agent-store/*"):
+        if not store_dir.is_dir() or store_dir.is_symlink():
+            continue
+        db = store_dir / "index.db"
+        if not db.is_file():
+            continue
+        for candidate in (db, Path(str(db) + "-wal")):
+            try:
+                if candidate.exists() and candidate.stat().st_mtime >= cutoff:
+                    return True
+            except OSError:
+                return True
+        con = c.ro_connect(db)
+        if con is None:
+            return True
+        try:
+            if not c.table_exists(con, "agents"):
+                continue
+            running_agents = _sdk_running_agent_ids(con)
+            if running_agents:
+                return True
+            for r in con.execute("SELECT * FROM agents"):
+                row = dict(r)
+                aid = row.get("agent_id")
+                agent_dir = (store_dir / "agents" / aid) if _is_safe_id(aid) else None
+                if _sdk_row_active(row, agent_dir, cutoff, running_agents):
+                    return True
+        except sqlite3.Error:
+            return True
+        finally:
+            con.close()
+    return False
 
 
 def _transcript_dirs(projects: Path, sid: str) -> list[Path]:
@@ -169,6 +307,101 @@ def _scan_cli(p: dict) -> list:
             for cwd, sess in by_cwd.items()]
 
 
+def _scan_acp(p: dict) -> list:
+    acp = p["acp"]
+    if not acp.is_dir():
+        return []
+    now = time.time()
+    cutoff = now - c.LIVE_WINDOW_MS / 1000
+    by_cwd: dict[str, list] = {}
+    for meta in acp.glob("*/meta.json"):
+        sdir = meta.parent
+        sid = sdir.name
+        if sdir.is_symlink() or not c.UUID_RE.match(sid):
+            continue
+        try:
+            m = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            m = {}
+        if not isinstance(m, dict):
+            m = {}
+        tdirs = _transcript_dirs(p["projects"], sid)
+        size = c.dir_size(sdir) + sum(c.dir_size(d) for d in tdirs)
+        snippet = _first_user_text(tdirs[0]) if tdirs else ""
+        mtime = max(_parse_ts(m.get("updatedAtMs") or m.get("updatedAt") or m.get("createdAtMs") or m.get("createdAt")),
+                    int(_dir_latest_mtime(sdir)))
+        extra = {"source": "ACP"}
+        if mtime >= cutoff:
+            extra["live"] = True
+        cwd = m.get("cwd") if isinstance(m.get("cwd"), str) else ""
+        by_cwd.setdefault(cwd, []).append(
+            c.session(sid, snippet or "(ACP 会话)", mtime, size, snippet, **extra))
+    return [c.project(f"acp:{cwd}", f"ACP · {cwd or '(未知目录)'}", cwd,
+                      bool(cwd) and not Path(cwd).exists(), sess)
+            for cwd, sess in by_cwd.items()]
+
+
+def _scan_sdk(p: dict) -> list:
+    projects = p["projects"]
+    if not projects.is_dir():
+        return []
+    now = time.time()
+    cutoff = now - c.LIVE_WINDOW_MS / 1000
+    out = []
+    for store_dir in sorted(projects.glob("*/sdk-agent-store/*")):
+        if not store_dir.is_dir() or store_dir.is_symlink():
+            continue
+        db = store_dir / "index.db"
+        if not db.is_file():
+            continue
+        con = c.ro_connect(db)
+        if con is None:
+            continue
+        try:
+            if not c.table_exists(con, "agents"):
+                continue
+            running_agents = _sdk_running_agent_ids(con)
+            rows = [dict(r) for r in con.execute("SELECT * FROM agents")]
+        except sqlite3.Error:
+            continue
+        finally:
+            con.close()
+
+        encoded_cwd = store_dir.parent.parent.name
+        ws_hash = store_dir.name
+        sessions = []
+        ws_cwd = ""
+        for row in rows:
+            aid = row.get("agent_id")
+            if not _is_safe_id(aid):
+                continue
+            agent_dir = store_dir / "agents" / aid
+            tdirs = _transcript_dirs(projects, aid) if c.UUID_RE.match(aid) else []
+            size = (c.dir_size(agent_dir) if agent_dir.exists() else 0) + sum(c.dir_size(d) for d in tdirs)
+            snippet = _first_user_text(tdirs[0]) if tdirs else ""
+            title = (row.get("name") or "").strip() if isinstance(row.get("name"), str) else ""
+            row_ts = max(_parse_ts(row.get("updated_at")), _parse_ts(row.get("created_at")))
+            dir_ts = int(_dir_latest_mtime(agent_dir)) if agent_dir.exists() else 0
+            mtime = max(row_ts, dir_ts)
+            extra = {"source": "SDK"}
+            if _sdk_row_active(row, agent_dir if agent_dir.exists() else None, cutoff, running_agents):
+                extra["live"] = True
+            cwd = _workspace_ref_to_cwd(row.get("workspace_ref"), "")
+            if cwd and not ws_cwd:
+                ws_cwd = cwd
+            sessions.append(c.session(aid, title or snippet or "(SDK 会话)", mtime, size, snippet, **extra))
+        if sessions:
+            label_target = ws_cwd or f"{encoded_cwd}/{ws_hash}"
+            out.append(c.project(
+                f"sdk:{encoded_cwd}/{ws_hash}",
+                f"SDK · {label_target}",
+                ws_cwd,
+                bool(ws_cwd) and not Path(ws_cwd).exists(),
+                sessions,
+            ))
+    return out
+
+
 def scan(dot: Path = DOT, user: Path = USER) -> dict:
     agent = c.new_agent(KEY, dot)
     p = _paths(dot, user)
@@ -176,8 +409,8 @@ def scan(dot: Path = DOT, user: Path = USER) -> dict:
         agent["installed"] = False
         return c.finalize(agent)
     ide, warn = _scan_ide(p)
-    agent["projects"] = ide + _scan_cli(p)
-    notes = ["删除 IDE 会话前必须退出 Cursor（CLI 会话不需要）", "IDE 会话删除为数据库硬删、不可逆"]
+    agent["projects"] = ide + _scan_cli(p) + _scan_acp(p) + _scan_sdk(p)
+    notes = ["删除 IDE 会话前必须退出 Cursor（CLI / ACP / SDK 会话不需要）", "IDE / SDK 会话删除为数据库硬删、不可逆"]
     if warn:
         notes.insert(0, warn)
     agent["note"] = "；".join(notes)
@@ -283,10 +516,137 @@ def _delete_cli(sids: set, mode: str, p: dict, removed: list, errors: list):
     return file_bytes
 
 
+def _delete_acp(sids: set, mode: str, p: dict, removed: list, errors: list) -> int:
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    targets = []
+    file_bytes = 0
+    for sid in sids:
+        sdir = p["acp"] / sid
+        if not sdir.exists() and not sdir.is_symlink():
+            continue
+        if sdir.is_symlink() or not c.path_within(sdir, p["acp"]):
+            raise ValueError(f"ACP 会话 {sid} 路径不安全，已拒绝删除")
+        if _dir_latest_mtime(sdir) >= cutoff:
+            raise ValueError(f"ACP 会话 {sid} 最近 10 分钟内仍有活动（可能正在运行），已拒绝删除")
+        targets.append(sdir)
+    for sdir in targets:
+        file_bytes += c.safe_remove(sdir, mode, removed, errors)
+    for sid in sids:
+        for d in _transcript_dirs(p["projects"], sid):
+            file_bytes += c.safe_remove(d, mode, removed, errors)
+    return file_bytes
+
+
+def _resolve_sdk_store(project_id: str, projects: Path) -> Path:
+    rel = project_id[len("sdk:"):]
+    parts = rel.split("/")
+    if len(parts) != 2 or not all(_is_safe_id(part) for part in parts):
+        raise ValueError("未知的 Cursor SDK 存储路径")
+    store_dir = projects / parts[0] / "sdk-agent-store" / parts[1]
+    if not c.path_within(store_dir, projects) or store_dir.is_symlink():
+        raise ValueError("Cursor SDK 存储路径不安全")
+    return store_dir
+
+
+def _delete_sdk(project_id: str, aids: set, mode: str, p: dict, removed: list, errors: list,
+                db_rows: dict) -> tuple[int, int]:
+    store_dir = _resolve_sdk_store(project_id, p["projects"])
+    db = store_dir / "index.db"
+    if not db.is_file() or db.is_symlink():
+        raise ValueError("找不到 SDK 会话索引数据库 index.db")
+
+    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
+    file_bytes = db_bytes = 0
+    ready_to_remove: list[str] = []
+
+    for aid in sorted(aids):
+        agent_dir = store_dir / "agents" / aid
+        if agent_dir.is_symlink() or (agent_dir.exists() and not c.path_within(agent_dir, store_dir)):
+            raise ValueError(f"SDK 会话 {aid} 目录路径不安全")
+        if agent_dir.exists() and _dir_latest_mtime(agent_dir) >= cutoff:
+            raise ValueError(f"SDK 会话 {aid} 最近 10 分钟内仍有活动，已拒绝删除")
+        ready_to_remove.append(aid)
+
+    committed: list[str] = []
+    con = sqlite3.connect(db, timeout=3)
+    con.row_factory = sqlite3.Row
+    try:
+        try:
+            con.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            # 锁冲突时直接跳过报错，不破坏库也不删目录
+            errors.append(f"sdk index.db 锁冲突: {e}")
+            return 0, 0
+        if not c.table_exists(con, "agents"):
+            con.rollback()
+            raise ValueError("SDK index.db 缺少 agents 表")
+        running_agents = _sdk_running_agent_ids(con)
+        for aid in ready_to_remove:
+            row = con.execute("SELECT * FROM agents WHERE agent_id=?", (aid,)).fetchone()
+            if row is None:
+                continue
+            agent_dir = store_dir / "agents" / aid
+            if _sdk_row_active(dict(row), agent_dir if agent_dir.exists() else None, cutoff, running_agents):
+                con.rollback()
+                raise ValueError(f"SDK 会话 {aid} 存在运行中任务或最近 10 分钟有活动，已拒绝删除")
+
+        ev_count = run_count = ag_count = 0
+        has_runs = c.table_exists(con, "runs")
+        has_events = c.table_exists(con, "run_events")
+        for aid in ready_to_remove:
+            if has_events and has_runs:
+                n, sz = residue.delete_sqlite_rows(
+                    con, "run_events", "run_id IN (SELECT run_id FROM runs WHERE agent_id=?)", (aid,))
+                ev_count += n
+                db_bytes += sz
+            if has_runs:
+                n, sz = residue.delete_sqlite_rows(con, "runs", "agent_id=?", (aid,))
+                run_count += n
+                db_bytes += sz
+            n, sz = residue.delete_sqlite_rows(con, "agents", "agent_id=?", (aid,))
+            ag_count += n
+            db_bytes += sz
+            committed.append(aid)
+        con.commit()
+        if ev_count:
+            db_rows["sdk-agent-store:run_events"] = ev_count
+        if run_count:
+            db_rows["sdk-agent-store:runs"] = run_count
+        if ag_count:
+            db_rows["sdk-agent-store:agents"] = ag_count
+    except sqlite3.OperationalError as e:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        errors.append(f"sdk index.db 写入冲突: {e}")
+        return 0, 0
+    except Exception:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        con.close()
+
+    for aid in committed:
+        agent_dir = store_dir / "agents" / aid
+        if agent_dir.exists():
+            file_bytes += c.safe_remove(agent_dir, mode, removed, errors)
+        if c.UUID_RE.match(aid):
+            for d in _transcript_dirs(p["projects"], aid):
+                file_bytes += c.safe_remove(d, mode, removed, errors)
+    return file_bytes, db_bytes
+
+
 def delete(project_id: str, ids: list, mode: str, dot: Path = DOT, user: Path = USER,
            gate: bool = True) -> dict:
     p = _paths(dot, user)
-    sids = {s for s in ids if isinstance(s, str) and c.UUID_RE.match(s)}
+    if project_id.startswith("sdk:"):
+        sids = {s for s in ids if _is_safe_id(s)}
+    else:
+        sids = {s for s in ids if isinstance(s, str) and c.UUID_RE.match(s)}
     removed, errors, db_rows = [], [], {}
     file_bytes = db_bytes = 0
     if sids:
@@ -294,6 +654,10 @@ def delete(project_id: str, ids: list, mode: str, dot: Path = DOT, user: Path = 
             file_bytes, db_bytes = _delete_ide(sids, mode, p, removed, errors, db_rows, gate)
         elif project_id.startswith("cli:"):
             file_bytes = _delete_cli(sids, mode, p, removed, errors)
+        elif project_id.startswith("acp:"):
+            file_bytes = _delete_acp(sids, mode, p, removed, errors)
+        elif project_id.startswith("sdk:"):
+            file_bytes, db_bytes = _delete_sdk(project_id, sids, mode, p, removed, errors, db_rows)
         else:
             raise ValueError("未知的 Cursor 项目类型")
         # 收掉清空了的 agent-transcripts / 项目壳（只收空目录，mcp-auth.json 等文件天然保留）

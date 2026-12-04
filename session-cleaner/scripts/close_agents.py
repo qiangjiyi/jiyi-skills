@@ -51,18 +51,30 @@ def _force_kill(app: reg.App, hard: bool) -> None:
         pass
 
 
-def close_one(app: reg.App) -> str:
-    """返回 closed / not_running / failed。"""
+def graceful_quit_app(app: reg.App, timeout: float = 5.0, quiet: bool = False) -> str:
+    """仅做优雅退出并等待进程结束，绝不强杀。返回 closed / not_running / failed。"""
     if not reg.app_running(app):
-        _say(f"· {app.display} 未运行，跳过。")
+        if not quiet:
+            _say(f"· {app.display} 未运行，跳过。")
         return "not_running"
-    _say(f"⚠ 检测到 {app.display} 正在运行，即将自动关闭 {app.display}…")
+    if not quiet:
+        _say(f"⚠ 检测到 {app.display} 正在运行，即将自动关闭 {app.display}…")
     _graceful_quit(app)
-    for _ in range(50):  # 最多等 ~5s 优雅退出
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
         if not reg.app_running(app):
-            _say(f"✓ 已关闭 {app.display}（优雅退出）。")
+            if not quiet:
+                _say(f"✓ 已关闭 {app.display}（优雅退出）。")
             return "closed"
         time.sleep(0.1)
+    return "failed"
+
+
+def close_one(app: reg.App) -> str:
+    """返回 closed / not_running / failed。"""
+    r = graceful_quit_app(app, timeout=5.0, quiet=False)
+    if r in ("not_running", "closed"):
+        return r
     if app.display in NO_FORCE_KILL:
         _say(f"✗ {app.display} 未响应退出（可能有未保存内容），请手动退出后再删除它的会话。")
         return "failed"

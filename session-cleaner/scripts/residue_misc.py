@@ -329,7 +329,7 @@ def _collect_cursor(home: Path) -> dict:
     headers = _rows(db, "composerHeaders", home, required=db.exists())
     live = {r["composerId"] for r in headers}
     # 计数只算真会话：空白窗口的草稿占位（composerId 如 empty-state-draft）不是会话，但仍在 live 里受保护
-    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "已归档草稿": 0, "命令行": 0}
+    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "已归档草稿": 0, "命令行": 0, "ACP": 0, "SDK": 0}
     counted = set()
     folders = agents_cursor._workspace_folders(paths["ws"])
     for r in headers:
@@ -348,7 +348,7 @@ def _collect_cursor(home: Path) -> dict:
         ide = _cursor_ide_session(r, paths["projects"], folders)
         if ide is not None:
             out["cli_sessions"].append(ide)
-    chats, transcripts = [], []
+    chats, acps, sdk_orphans, transcripts = [], [], [], []
     cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
     protected = set()
     for chat in paths["chats"].glob("*/*"):
@@ -364,6 +364,79 @@ def _collect_cursor(home: Path) -> dict:
             out["live_size"] += c.dir_size(chat)
         if _recent_path(chat, cutoff):
             protected.add(chat.name)
+    if _safe_path(paths["acp"], home) and paths["acp"].is_dir():
+        for acp_dir in paths["acp"].iterdir():
+            if not _safe_path(acp_dir, home) or not acp_dir.is_dir() or not c.UUID_RE.fullmatch(acp_dir.name):
+                continue
+            acps.append(acp_dir)
+            if (acp_dir / "meta.json").exists():
+                if acp_dir.name not in counted:
+                    counted.add(acp_dir.name)
+                    counts["ACP"] += 1
+                    out["cli_sessions"].append(_cursor_acp_session(acp_dir, paths["projects"]))
+                live.add(acp_dir.name)
+                out["live_size"] += c.dir_size(acp_dir)
+            if _recent_path(acp_dir, cutoff):
+                protected.add(acp_dir.name)
+    if _safe_path(paths["projects"], home) and paths["projects"].is_dir():
+        for store_dir in sorted(paths["projects"].glob("*/sdk-agent-store/*")):
+            if not _safe_path(store_dir, home) or not store_dir.is_dir():
+                continue
+            db_path = store_dir / "index.db"
+            agents_dir = store_dir / "agents"
+            if not db_path.is_file() or not _safe_path(db_path, home):
+                continue
+            con = c.ro_connect(db_path)
+            if con is None:
+                # index.db 不可读时保守保护全部目录，避免误判孤儿
+                if _safe_path(agents_dir, home) and agents_dir.is_dir():
+                    for ad in agents_dir.iterdir():
+                        protected.add(ad.name)
+                continue
+            try:
+                if not c.table_exists(con, "agents"):
+                    continue
+                running_agents = agents_cursor._sdk_running_agent_ids(con)
+                sdk_rows = [dict(r) for r in con.execute("SELECT * FROM agents")]
+            except sqlite3.Error:
+                if _safe_path(agents_dir, home) and agents_dir.is_dir():
+                    for ad in agents_dir.iterdir():
+                        protected.add(ad.name)
+                continue
+            finally:
+                con.close()
+            encoded_cwd = store_dir.parent.parent.name
+            ws_hash = store_dir.name
+            store_live: set[str] = set()
+            for row in sdk_rows:
+                aid = row.get("agent_id")
+                if not agents_cursor._is_safe_id(aid):
+                    continue
+                store_live.add(aid)
+                live.add(aid)
+                agent_dir = agents_dir / aid
+                has_dir = _safe_path(agent_dir, home) and agent_dir.is_dir()
+                if has_dir:
+                    out["live_size"] += c.dir_size(agent_dir)
+                is_active = agents_cursor._sdk_row_active(
+                    row, agent_dir if has_dir else None, cutoff, running_agents)
+                if is_active:
+                    protected.add(aid)
+                if aid not in counted:
+                    counted.add(aid)
+                    counts["SDK"] += 1
+                    out["cli_sessions"].append(_cursor_sdk_session(
+                        row, agent_dir if has_dir else None, paths["projects"],
+                        encoded_cwd, ws_hash, is_active))
+            if _safe_path(agents_dir, home) and agents_dir.is_dir():
+                for ad in agents_dir.iterdir():
+                    if not _safe_path(ad, home) or not ad.is_dir() or not agents_cursor._is_safe_id(ad.name):
+                        continue
+                    if ad.name not in store_live:
+                        if _recent_path(ad, cutoff):
+                            protected.add(ad.name)
+                        else:
+                            sdk_orphans.append(ad)
     for path in paths["projects"].glob("*/agent-transcripts/*"):
         if _safe_path(path, home) and path.is_dir() and c.UUID_RE.fullmatch(path.name):
             transcripts.append(path)
@@ -393,6 +466,12 @@ def _collect_cursor(home: Path) -> dict:
     for chat in chats:
         if chat.name not in protected:
             _add_path(out, "cursor", chat.name, "satellite", chat, home)
+    for acp_dir in acps:
+        if acp_dir.name not in protected:
+            _add_path(out, "cursor", acp_dir.name, "satellite", acp_dir, home)
+    for ad in sdk_orphans:
+        if ad.name not in protected:
+            _add_path(out, "cursor", ad.name, "satellite", ad, home)
     for path in transcripts:
         if path.name in live:
             out["live_size"] += c.dir_size(path)
@@ -451,10 +530,58 @@ def _cursor_cli_session(chat: Path, projects: Path) -> dict:
         "title": "命令行 · " + ((agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or "(无摘要)"),
         "cwd": cwd,
         # 活跃判断取 meta 时间与目录 mtime 的较新者，宁可多跳过也不误删
-        "mtime": max(int(updated // 1000) if isinstance(updated, (int, float)) else 0, c.mtime_of(chat)),
+        "mtime": max(int(updated // 1000) if isinstance(updated, (int, float)) else 0,
+                     int(agents_cursor._dir_latest_mtime(chat))),
         "size": c.dir_size(chat) + sum(c.dir_size(d) for d in tdirs),
         "project_id": f"cli:{cwd}",
     }
+
+
+def _cursor_acp_session(acp_dir: Path, projects: Path) -> dict:
+    """Cursor 无界面 ACP 会话（~/.cursor/acp-sessions/<uuid>/）。"""
+    try:
+        meta = json.loads((acp_dir / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    tdirs = agents_cursor._transcript_dirs(projects, acp_dir.name)
+    updated = agents_cursor._parse_ts(
+        meta.get("updatedAtMs") or meta.get("updatedAt") or meta.get("createdAtMs") or meta.get("createdAt")
+    )
+    cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else ""
+    return {
+        "id": acp_dir.name,
+        "title": "ACP · " + ((agents_cursor._first_user_text(tdirs[0]) if tdirs else "") or "(无摘要)"),
+        "cwd": cwd,
+        "mtime": max(updated, int(agents_cursor._dir_latest_mtime(acp_dir))),
+        "size": c.dir_size(acp_dir) + sum(c.dir_size(d) for d in tdirs),
+        "project_id": f"acp:{cwd}",
+    }
+
+
+def _cursor_sdk_session(row: dict, agent_dir: Path | None, projects: Path,
+                        encoded_cwd: str, ws_hash: str, is_active: bool) -> dict:
+    """Cursor 无界面 SDK 会话（~/.cursor/projects/<encoded-cwd>/sdk-agent-store/<ws-hash>/）。"""
+    aid = row["agent_id"]
+    tdirs = agents_cursor._transcript_dirs(projects, aid) if c.UUID_RE.match(aid) else []
+    name = (row.get("name") or "").strip() if isinstance(row.get("name"), str) else ""
+    snippet = agents_cursor._first_user_text(tdirs[0]) if tdirs else ""
+    row_ts = max(agents_cursor._parse_ts(row.get("updated_at")), agents_cursor._parse_ts(row.get("created_at")))
+    dir_ts = int(agents_cursor._dir_latest_mtime(agent_dir)) if agent_dir is not None and agent_dir.exists() else 0
+    cwd = agents_cursor._workspace_ref_to_cwd(row.get("workspace_ref"), encoded_cwd)
+    item = {
+        "id": aid,
+        "title": "SDK · " + (name or snippet or "(无标题)"),
+        "cwd": cwd,
+        "mtime": max(row_ts, dir_ts),
+        "size": (c.dir_size(agent_dir) if agent_dir is not None and agent_dir.exists() else 0)
+                + sum(c.dir_size(d) for d in tdirs),
+        "project_id": f"sdk:{encoded_cwd}/{ws_hash}",
+    }
+    if is_active:
+        item["active"] = True
+    return item
 
 
 def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path | None = None) -> dict:
@@ -466,8 +593,8 @@ def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path |
     if not current["read_ok"] or len(sessions) != 1:
         raise ValueError("该会话不是可删除的会话")
     session = sessions[0]
-    if time.time() - session["mtime"] < c.LIVE_WINDOW_MS / 1000:
-        raise ValueError("会话 10 分钟内仍有活动")
+    if session.get("active") or time.time() - session["mtime"] < c.LIVE_WINDOW_MS / 1000:
+        raise ValueError("会话正在运行或 10 分钟内仍有活动")
     result = residue.make_result()
     if key == "zcode":
         deleted = agent_delete.delete_zcode_sessions([session_id], mode, home=home)

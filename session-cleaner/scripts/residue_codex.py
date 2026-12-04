@@ -327,7 +327,7 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
             # 会话可能在扫描后恢复活动，持有写锁后再核对一次。
             if _thread_mtime(rows[0]) >= time.time() - 10 * 60:
                 raise ValueError("会话 10 分钟内仍有活动")
-            count = 0
+            count = freed = 0
             for table in ("thread_dynamic_tools", "thread_attachments", "guardian_review_feedback",
                           "thread_read_receipts", "thread_spawn_edges"):
                 if not agent_common.table_exists(con, table):
@@ -338,11 +338,16 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
                 else:
                     where = "thread_id = ?"
                     args = (session_id,)
-                count += con.execute(f"DELETE FROM {table} WHERE {where}", args).rowcount
-            count += con.execute("DELETE FROM threads WHERE id = ?", (session_id,)).rowcount
+                n, size = residue.delete_sqlite_rows(con, table, where, args)
+                count += n
+                freed += size
+            n, size = residue.delete_sqlite_rows(con, "threads", "id = ?", (session_id,))
+            count += n
+            freed += size
             con.commit()
             result["hard_deleted"] += count
             result["cleaned"] += count
+            result["freed"] += freed
         except BaseException:
             con.rollback()
             raise
@@ -361,7 +366,7 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
     except (OSError, ValueError, sqlite3.Error) as error:
         result["failed"].append({"rid": str(path), "error": type(error).__name__})
         return result
-    for key in ("removed", "trashed_bytes", "hard_deleted", "cleaned", "failed"):
+    for key in ("removed", "trashed_bytes", "hard_deleted", "cleaned", "failed", "freed"):
         result[key] += outcome[key]
     return result
 
@@ -374,6 +379,7 @@ def _clean_db(path: Path, items: list[dict], root: Path, live: set[str], result:
         con.execute("BEGIN IMMEDIATE")
         codex_state_db.check_live(root, live)
         counts = []
+        freed = 0
         for item in items:
             table = item["target"]["table"]
             if table not in allowed:
@@ -382,13 +388,15 @@ def _clean_db(path: Path, items: list[dict], root: Path, live: set[str], result:
             if schema is None:
                 raise ValueError("Codex 表结构变化")
             _, where = schema
-            n = con.execute(f"DELETE FROM {table} WHERE thread_id = ? AND ({where})",
-                            (item["session_id"],)).rowcount
+            n, size = residue.delete_sqlite_rows(con, table, f"thread_id = ? AND ({where})",
+                                                 (item["session_id"],))
             counts.append(n)
+            freed += size
         codex_state_db.check_live(root, live)
         con.commit()
         result["cleaned"] += sum(n > 0 for n in counts)
         result["hard_deleted"] += sum(counts)
+        result["freed"] += freed
     except BaseException:
         con.rollback()
         raise
@@ -401,6 +409,7 @@ def _clean_index(path: Path, items: list[dict], root: Path, live: set[str], resu
     raw = path.read_bytes()
     kept = []
     removed = []
+    freed = 0
     for line in raw.splitlines(keepends=True):
         try:
             obj = json.loads(line)
@@ -409,6 +418,7 @@ def _clean_index(path: Path, items: list[dict], root: Path, live: set[str], resu
         tid = obj.get("id") if isinstance(obj, dict) else None
         if isinstance(tid, str) and tid in drop:
             removed.append(tid)
+            freed += len(line)
         else:
             kept.append(line)
     if not removed:
@@ -427,6 +437,7 @@ def _clean_index(path: Path, items: list[dict], root: Path, live: set[str], resu
         os.replace(tmp, path)
         result["cleaned"] += len(set(removed))
         result["hard_deleted"] += len(removed)
+        result["freed"] += freed
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -468,6 +479,7 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
                     outcome = codex_state_db.prune(path, {r["session_id"] for r in items})
                     result["hard_deleted"] += outcome["removed_total"]
                     result["cleaned"] += len(outcome["pruned"])
+                    result["freed"] += outcome["freed"]
                     for failure in outcome["failed"]:
                         for item in items:
                             if item["target"]["key"] == failure["key"]:
@@ -490,5 +502,8 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
         roots = [home / path.relative_to(agent_delete.HOME)
                  for path in agent_delete.prune_roots().get(KEY, [])]
         roots = [path for path in roots if _safe_path(path, home)]
-        agent_delete.prune_empty_dirs(roots, mode, result["removed"], keep_names=live)
+        size = agent_delete.prune_empty_dirs(roots, mode, result["removed"], keep_names=live)
+        result["freed"] += size
+        if mode == "trash":
+            result["trashed_bytes"] += size
     return result

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ class App:
     quit_name: str        # osascript `tell application "<quit_name>" to quit`
     bundle_marker: str    # 主进程可执行路径片段（pgrep -f 匹配），如 "/WorkBuddy.app/Contents/MacOS/"
     win_image: str = ""   # Windows 进程名
+    alternate_bundle_markers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,8 @@ WORKBUDDY = App("WorkBuddy", "WorkBuddy", "/WorkBuddy.app/Contents/MacOS/", "Wor
 CURSOR = App("Cursor", "Cursor", "/Cursor.app/Contents/MacOS/", "Cursor.exe")
 DOUBAO = App("豆包", "Doubao", "/Doubao.app/Contents/MacOS/", "Doubao.exe")
 GROK = App("Grok Bot", "Grok Bot", "/Grok Bot.app/Contents/MacOS/", "Grok Bot.exe")
-T3CODE = App("T3 Code", "T3 Code (Beta)", "/T3 Code", "T3 Code.exe")
+T3CODE = App("T3 Code", "T3 Code (Beta)", "/T3 Code (Beta).app/Contents/MacOS/",
+             "T3 Code.exe", ("/T3 Code.app/Contents/MacOS/",))
 
 AGENTS: tuple[AgentSpec, ...] = (
     AgentSpec(
@@ -189,7 +192,7 @@ def _ps_table() -> dict[int, tuple[int, str]] | None:
     """pid -> (ppid, 完整命令行)。拿不到返回 None（调用方保守处理）。"""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
-                             capture_output=True, text=True, timeout=5).stdout
+                             capture_output=True, text=True, timeout=5, check=True).stdout
     except Exception:
         return None
     table = {}
@@ -204,9 +207,12 @@ def _ps_table() -> dict[int, tuple[int, str]] | None:
     return table
 
 
-def ancestor_commands(pid: int | None = None) -> list[str]:
+_CURRENT_PROCESSES = object()
+
+
+def ancestor_commands(pid: int | None = None, *, table=_CURRENT_PROCESSES) -> list[str]:
     """当前进程（含自身）到 launchd 的命令行链。"""
-    table = _ps_table()
+    table = _ps_table() if table is _CURRENT_PROCESSES else table
     if not table:
         return []
     cur = pid or os.getpid()
@@ -220,16 +226,23 @@ def ancestor_commands(pid: int | None = None) -> list[str]:
 
 
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"}
+_T3_GEMINI_DIR = re.compile(
+    r"""\sacp(?:\s+\S+)*?\s+--gemini-dir(?:=|\s+)(?:"/[^"]*/\.t3/userdata/[^"]*"|'/[^']*/\.t3/userdata/[^']*'|/[^\s]*/\.t3/userdata/[^\s]*)(?=\s|$)"""
+)
+
+
+def _program_name(cmd: str) -> str:
+    parts = cmd.split(None, 1)
+    return os.path.basename(parts[0].strip("\"'")).lstrip("-") if parts else ""
 
 
 def detect_host(chain: list[str] | None = None) -> str | None:
     """从进程祖先链判断当前 skill 跑在哪个 Agent 里。离自己最近的命中优先。"""
     chain = ancestor_commands() if chain is None else chain
     for cmd in chain:
-        parts = cmd.split(None, 1)
-        argv0 = os.path.basename(parts[0]) if parts else ""
+        argv0 = _program_name(cmd)
         # shell 不会是宿主，它的 -c 参数里是任意命令文本（可能恰好提到别的 Agent），整行跳过
-        if argv0.lstrip("-") in _SHELLS:
+        if argv0 in _SHELLS:
             continue
         # 只看程序部分：参数从第一个 " -" 开始，里面的文字不算（App 路径可能带空格，不能按空格切）
         head = cmd.split(" -", 1)[0]
@@ -253,7 +266,7 @@ def host_info(chain: list[str] | None = None) -> dict:
     }
 
 
-def app_running(app: App, table: dict | None = None) -> bool | None:
+def app_running(app: App, table=_CURRENT_PROCESSES) -> bool | None:
     """主进程是否在跑。True/False；查不到进程表返回 None（门禁应保守拒绝）。"""
     if sys.platform.startswith("win"):
         try:
@@ -262,41 +275,50 @@ def app_running(app: App, table: dict | None = None) -> bool | None:
             return app.win_image.lower() in out.lower()
         except Exception:
             return None
-    table = _ps_table() if table is None else table
+    table = _ps_table() if table is _CURRENT_PROCESSES else table
     if table is None:
         return None
-    return any(app.bundle_marker in cmd for _pp, cmd in table.values())
+    markers = (app.bundle_marker, *app.alternate_bundle_markers)
+    paths = re.compile(
+        r'^["\']?/(?:[^/\r\n]*[^/\s]/)*(?:'
+        + "|".join(re.escape(marker.lstrip("/")) for marker in markers)
+        + r')[^/\s]'
+    )
+    return any(_program_name(cmd) not in _SHELLS and paths.match(cmd.split(" -", 1)[0])
+               for _pp, cmd in table.values())
 
 
-def cli_processes_running(key: str, table: dict | None = None) -> bool | None:
+def cli_processes_running(key: str, table=_CURRENT_PROCESSES) -> bool | None:
     """无 App 的命令行端（如 agy）是否有进程在跑；查不到进程表返回 None（门禁应保守拒绝）。"""
     spec = BY_KEY[key]
     if not spec.process_markers:
         return False
-    table = _ps_table() if table is None else table
+    table = _ps_table() if table is _CURRENT_PROCESSES else table
     if table is None:
         return None
     me = os.getpid()
     for pid, (_pp, cmd) in table.items():
         if pid == me or not cmd:
             continue
-        parts = cmd.split(None, 1)
-        argv0 = os.path.basename(parts[0]) if parts else ""
+        argv0 = _program_name(cmd)
         # 同 detect_host：跳过 shell，只看程序路径而非参数文本，避免命令行参数里恰好提到目录名被误判
-        if argv0.lstrip("-") in _SHELLS:
+        if argv0 in _SHELLS:
             continue
         head = cmd.split(" -", 1)[0]
         if any(m in head for m in spec.process_markers) or argv0 in spec.host_commands:
+            if key == "antigravity_cli" and _T3_GEMINI_DIR.search(cmd):
+                continue
             return True
     return False
 
 
-def running_apps(key: str) -> list[str] | None:
+def running_apps(key: str, table=_CURRENT_PROCESSES) -> list[str] | None:
     """该 Agent 需要退出却仍在运行的 App 展示名；进程表不可用返回 None。"""
     spec = BY_KEY[key]
     if not spec.apps:
         return []
-    table = None if sys.platform.startswith("win") else _ps_table()
+    if table is _CURRENT_PROCESSES and not sys.platform.startswith("win"):
+        table = _ps_table()
     if table is None and not sys.platform.startswith("win"):
         return None
     out = []

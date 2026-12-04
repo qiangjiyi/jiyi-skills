@@ -13,6 +13,7 @@ from pathlib import Path
 
 import agent_common
 import agent_registry
+import residue
 
 STATE_NAME = ".codex-global-state.sqlite"
 ROW_PREFIXES = {
@@ -200,7 +201,7 @@ def prune(db_path: Path, drop_ids: set[str]) -> dict:
     root = db_path.parent
     live = live_thread_ids(root)
     drop_ids = {tid for tid in drop_ids if is_thread_id(tid)} - live
-    result = {"pruned": [], "removed_total": 0, "failed": []}
+    result = {"pruned": [], "removed_total": 0, "failed": [], "freed": 0}
     if not drop_ids:
         return result
     con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)
@@ -241,13 +242,15 @@ def prune(db_path: Path, drop_ids: set[str]) -> dict:
             where = "scope IS ? AND key = ? AND value = ?"
             args = (scope, key, raw)
             if replacement is None:
-                changed = con.execute(f"DELETE FROM settings WHERE {where}", args).rowcount
+                changed, size = residue.delete_sqlite_rows(con, "settings", where, args)
             else:
                 changed = con.execute(f"UPDATE settings SET value = ? WHERE {where}",
                                       (replacement,) + args).rowcount
+                size = len(raw.encode("utf-8")) - len(replacement.encode("utf-8"))
             if changed:
                 result["pruned"].extend((key, tid) for tid in sorted(hits))
                 result["removed_total"] += changed * count
+                result["freed"] += max(0, size)
         check_live(root, live)
         con.commit()
     except BaseException:

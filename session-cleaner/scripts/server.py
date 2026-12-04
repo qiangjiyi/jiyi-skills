@@ -350,7 +350,7 @@ def handle_delete_all(req):
                 if not gone:
                     total["failed"].append({"rid": f"{key}:session:{sid}", "error": type(exc).__name__})
                 continue
-            for field in ("cleaned", "trashed_bytes", "hard_deleted"):
+            for field in ("cleaned", "trashed_bytes", "hard_deleted", "freed"):
                 total[field] += result.get(field, 0)
             total["removed"].extend(result.get("removed", []))
             total["failed"].extend(result.get("failed", []))

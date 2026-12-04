@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agyhub_summaries  # noqa: E402  (sibling module, needs path bootstrap above)
 import codex_ui_state  # noqa: E402
+import residue  # noqa: E402
 
 HOME = Path.home()
 
@@ -79,21 +80,26 @@ def hard_delete(path: Path) -> None:
         path.unlink()
 
 
-def remove_path(path: Path, mode: str, removed: list) -> None:
-    """Remove one path (trash or hard). Missing path is a no-op success."""
+def remove_path(path: Path, mode: str, removed: list) -> int:
+    """删除单个路径，返回删除前的大小。"""
+    from agent_common import dir_size
+
     if not path.exists() and not path.is_symlink():
-        return
+        return 0
+    size = dir_size(path)
     if mode == "trash":
         move_to_trash(path)
     else:
         hard_delete(path)
     removed.append(str(path))
+    return size
 
 
-def _rewrite_jsonl(path: Path, drop_ids: set, id_keys: tuple) -> int:
+def _rewrite_jsonl(path: Path, drop_ids: set, id_keys: tuple) -> tuple[int, int]:
     """Drop lines whose any id_key value is in drop_ids. Returns removed count."""
     if not path.exists() or not drop_ids:
-        return 0
+        return 0, 0
+    before = path.stat().st_size
     kept, removed = [], 0
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -110,7 +116,7 @@ def _rewrite_jsonl(path: Path, drop_ids: set, id_keys: tuple) -> int:
     with tmp.open("w", encoding="utf-8") as f:
         f.writelines(kept)
     os.replace(tmp, path)
-    return removed
+    return removed, max(0, before - path.stat().st_size) if removed else 0
 
 
 # ─────────────────────── empty-dir / orphan pruning ───────────────────────
@@ -150,7 +156,7 @@ def _dir_empty(d: Path) -> bool:
         return False
 
 
-def prune_empty_dirs(roots, mode: str, removed: list, keep_names=None, keep_paths=None) -> None:
+def prune_empty_dirs(roots, mode: str, removed: list, keep_names=None, keep_paths=None) -> int:
     """自底向上清掉 roots 下的空目录（含只剩 .DS_Store 的），删到 root 为止，不删 root。
     keep_names 里的目录名即使为空也保留——护住活跃会话的卫星目录（session-env/
     file-history/tasks 下以活跃 sid 命名的目录）。否则空目录清理会无差别地把活跃会话恰好为空
@@ -160,6 +166,7 @@ def prune_empty_dirs(roots, mode: str, removed: list, keep_names=None, keep_path
     否则空 memory 会把整个项目壳永久焊在磁盘上。"""
     keep = keep_names or set()
     keep_p = {str(Path(p)) for p in (keep_paths or ())}
+    freed = 0
     for root in roots:
         if not root.is_dir():
             continue
@@ -167,9 +174,10 @@ def prune_empty_dirs(roots, mode: str, removed: list, keep_names=None, keep_path
             p = Path(cur)
             if p != root and p.name not in keep and str(p) not in keep_p and _dir_empty(p):
                 try:
-                    remove_path(p, mode, removed)
+                    freed += remove_path(p, mode, removed)
                 except Exception:
                     pass
+    return freed
 
 
 def _claude_live_sids() -> set:
@@ -277,18 +285,20 @@ def _claude_session_paths(root: Path, project_dirname: str, sid: str) -> list:
 def delete_claude_sessions(project_dirname: str, sids: list, mode: str) -> dict:
     root = HOME / ".claude"
     removed, errors = [], []
+    file_bytes = 0
     for sid in sids:
         for p in _claude_session_paths(root, project_dirname, sid):
             try:
-                remove_path(p, mode, removed)
+                file_bytes += remove_path(p, mode, removed)
             except Exception as e:
                 errors.append(f"{p}: {e}")
-    history_rows = _rewrite_jsonl(root / "history.jsonl", set(sids), ("sessionId",))
+    history_rows, history_bytes = _rewrite_jsonl(root / "history.jsonl", set(sids), ("sessionId",))
     # 收尾：删完后 projects/<dir>（及 session-env 等）里空了的目录一并收掉——逐会话删
     # 到最后一个时目录就空了，这正是空目录残留的根因，不再依赖调用方传 remove_empty_dir。
-    prune_empty_dirs(prune_roots()["claude"], mode, removed,
-                     _claude_live_sids(), _claude_live_memory_dirs())
-    return {"removed": removed, "history_rows": history_rows, "errors": errors}
+    file_bytes += prune_empty_dirs(prune_roots()["claude"], mode, removed,
+                                  _claude_live_sids(), _claude_live_memory_dirs())
+    return {"removed": removed, "history_rows": history_rows, "errors": errors,
+            "freed": file_bytes + history_bytes, "trashed_bytes": file_bytes if mode == "trash" else 0}
 
 
 def delete_claude_orphan_dir(project_dirname: str, mode: str) -> dict:
@@ -504,8 +514,8 @@ def delete_codex_threads(ids: list, mode: str = "rm") -> dict:
             _safe_remove(ws, file_mode, removed, errors)
 
     # 2) jsonl index lines (hard)
-    jl1 = _rewrite_jsonl(root / "session_index.jsonl", target_ids, ("id",))
-    jl2 = _rewrite_jsonl(root / "history.jsonl", target_ids, ("session_id", "id"))
+    jl1, _ = _rewrite_jsonl(root / "session_index.jsonl", target_ids, ("id",))
+    jl2, _ = _rewrite_jsonl(root / "history.jsonl", target_ids, ("session_id", "id"))
     db_rows["session_index.jsonl"] = jl1
     db_rows["history.jsonl"] = jl2
 
@@ -649,11 +659,12 @@ def _table_exists(con: sqlite3.Connection, table: str) -> bool:
     ).fetchone() is not None
 
 
-def _safe_remove(path: Path, mode: str, removed: list, errors: list) -> None:
+def _safe_remove(path: Path, mode: str, removed: list, errors: list) -> int:
     try:
-        remove_path(path, mode, removed)
+        return remove_path(path, mode, removed)
     except Exception as e:
         errors.append(f"{path}: {e}")
+        return 0
 
 
 # ─────────────────────────── ZCode ───────────────────────────
@@ -727,6 +738,7 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
     tasks_db = base / ".zcode" / "v2" / "tasks-index.sqlite"
     removed, errors = [], []
     db_rows: dict = {}
+    file_bytes = db_bytes = 0
 
     sess_ids: set[str] = set()
     task_orphans: list[str] = []
@@ -744,6 +756,8 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
             con = sqlite3.connect(state_db)
             con.row_factory = sqlite3.Row
             try:
+                con.execute("PRAGMA foreign_keys = ON")
+                con.execute("BEGIN IMMEDIATE")
                 # 子代理会话随父会话一起删（transcript 本就在父会话目录里）
                 expanding = set(sess_ids)
                 while expanding:
@@ -762,15 +776,25 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
                         raise ValueError(
                             "会话 %s 最近 10 分钟内仍有活动（可能正在运行），已拒绝删除；"
                             "请先结束该会话再试。" % live[0])
-                    con.execute("PRAGMA foreign_keys = ON")
+                    freed = 0
                     if _table_exists(con, "input_history"):
-                        cur = con.execute(
-                            f"DELETE FROM input_history WHERE session_id IN ({qmarks})", list(sess_ids))
-                        db_rows["db.sqlite:input_history"] = cur.rowcount
-                    cur = con.execute(
-                        f"DELETE FROM session WHERE id IN ({qmarks})", list(sess_ids))
-                    db_rows["db.sqlite:session(cascade)"] = cur.rowcount
+                        n, freed = residue.delete_sqlite_rows(
+                            con, "input_history", f"session_id IN ({qmarks})", list(sess_ids))
+                        db_rows["db.sqlite:input_history"] = n
+                    # 级联子表由 SQLite 删除，按事务前后的记录大小差额统计。
+                    cascade_sizes = []
+                    for table in ("message", "part", "session_entry", "todo", "usage"):
+                        cols = [r[1] for r in con.execute(f'PRAGMA table_info("{table}")')]
+                        if "session_id" in cols:
+                            sql = (f'SELECT coalesce(sum({residue.sqlite_row_size(cols)}), 0) '
+                                   f'FROM "{table}" WHERE session_id IN ({qmarks})')
+                            cascade_sizes.append((sql, con.execute(sql, list(sess_ids)).fetchone()[0]))
+                    n, size = residue.delete_sqlite_rows(con, "session", f"id IN ({qmarks})", list(sess_ids))
+                    db_rows["db.sqlite:session(cascade)"] = n
+                    freed += size + sum(before - con.execute(sql, list(sess_ids)).fetchone()[0]
+                                        for sql, before in cascade_sizes)
                     con.commit()
+                    db_bytes += freed
             finally:
                 con.close()
         except ValueError:
@@ -781,7 +805,7 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
     # 2) 卫星文件（含数据库里不存在的孤儿残留目录/文件）
     for sid in sorted(sess_ids):
         for p in _zcode_satellite_paths(sid, base):
-            _safe_remove(p, mode, removed, errors)
+            file_bytes += _safe_remove(p, mode, removed, errors)
 
     # 3) v2 任务索引行（会话删除后索引行必须同步消失，否则任务列表留死条目）
     if tasks_db.exists():
@@ -791,10 +815,11 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
             try:
                 if tids and _table_exists(con, "tasks"):
                     qmarks = ",".join("?" * len(tids))
-                    cur = con.execute(
-                        f"DELETE FROM tasks WHERE task_id IN ({qmarks})", tids)
-                    db_rows["tasks-index.sqlite:tasks"] = cur.rowcount
+                    con.execute("BEGIN IMMEDIATE")
+                    n, size = residue.delete_sqlite_rows(con, "tasks", f"task_id IN ({qmarks})", tids)
+                    db_rows["tasks-index.sqlite:tasks"] = n
                     con.commit()
+                    db_bytes += size
             finally:
                 con.close()
         except sqlite3.Error as e:
@@ -803,11 +828,12 @@ def delete_zcode_sessions(ids: list, mode: str = "rm", now_ms: int | None = None
     # 4) 收尾：清空目录（护住仍存活会话的卫星目录，即使它暂时是空的）
     try:
         zcode_prune = [root / sub for sub in ("artifacts", "exec", "image-cache", "agents", "rollout")]
-        prune_empty_dirs(zcode_prune, mode, removed,
-                         keep_names=_zcode_live_sids(base))
+        file_bytes += prune_empty_dirs(zcode_prune, mode, removed,
+                                       keep_names=_zcode_live_sids(base))
     except Exception as e:
         errors.append(f"prune: {e}")
-    return {"removed": removed, "errors": errors, "db_rows": db_rows}
+    return {"removed": removed, "errors": errors, "db_rows": db_rows, "freed": file_bytes + db_bytes,
+            "trashed_bytes": file_bytes if mode == "trash" else 0}
 
 
 # ─────────────────────────── CLI：流程默认清扫 ───────────────────────────

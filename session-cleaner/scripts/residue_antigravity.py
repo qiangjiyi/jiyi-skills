@@ -110,7 +110,10 @@ def _prune(key: str, root: Path, mode: str, result: dict) -> None:
         if parent.is_dir():
             for cur, dirs, _ in os.walk(parent, followlinks=False):
                 keep_paths.extend(Path(cur) / name for name in dirs)
-    agent_delete.prune_empty_dirs(roots, mode, result["removed"], keep_paths=keep_paths)
+    size = agent_delete.prune_empty_dirs(roots, mode, result["removed"], keep_paths=keep_paths)
+    result["freed"] += size
+    if mode == "trash":
+        result["trashed_bytes"] += size
 
 
 def _live_sources(root: Path) -> tuple[list[tuple[str, bytes]], list[dict]]:
@@ -358,6 +361,7 @@ def _clean_orphans(items: list[dict], result: dict) -> None:
                     if path.read_bytes() != original:
                         raise ValueError("会话索引已变化")
                     _write_bytes_atomic(path, updated)
+                    result["freed"] += len(original) - len(updated)
                     result["cleaned"] += len(removed)
                     result["hard_deleted"] += len(removed)
             else:
@@ -392,7 +396,8 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
             if keys:
                 for key in keys:
                     del obj[key]
-                c.write_json_atomic(path, obj, like_text=original)
+                size = c.write_json_atomic(path, obj, like_text=original)
+                result["freed"] += max(0, len(original.encode("utf-8")) - size)
                 result["cleaned"] += len(keys)
                 result["hard_deleted"] += len(keys)
         except (OSError, ValueError) as exc:
@@ -472,6 +477,7 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
                 if pb.read_bytes() != original:
                     raise ValueError("会话索引已变化")
                 _write_bytes_atomic(pb, updated)
+                result["freed"] += len(original) - len(updated)
                 result["hard_deleted"] += len(removed)
                 result["cleaned"] += len(removed)
     except (OSError, ValueError, IndexError) as exc:
@@ -488,7 +494,8 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
                 if keys:
                     for key in keys:
                         del obj[key]
-                    c.write_json_atomic(storage, obj, like_text=original)
+                    size = c.write_json_atomic(storage, obj, like_text=original)
+                    result["freed"] += max(0, len(original.encode("utf-8")) - size)
                     result["hard_deleted"] += len(keys)
                     result["cleaned"] += len(keys)
         except (OSError, ValueError) as exc:

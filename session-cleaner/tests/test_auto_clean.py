@@ -1,11 +1,19 @@
 """auto_clean.py 核心安全边界单元测试。"""
+import json
 import os
+import sqlite3
+import tempfile
 import sys
 import unittest
+from contextlib import ExitStack, closing
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import agent_delete  # noqa: E402
 import auto_clean  # noqa: E402
+import residue  # noqa: E402
 
 
 class TestAutoCleanBoundaries(unittest.TestCase):
@@ -70,6 +78,301 @@ class TestAutoCleanBoundaries(unittest.TestCase):
         self.assertIn("999", md)
         self.assertIn("rate limit", md)
         self.assertIn("补发重整", md)
+
+
+class TestContextSync(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.db = home / "hub.db"
+        cli = home / "agent-autoloop"
+        cli.touch()
+        stack.enter_context(patch.object(auto_clean, "HUB_DB", self.db))
+        stack.enter_context(patch.object(auto_clean, "AUTOLOOP_BIN", cli))
+        stack.enter_context(patch.object(auto_clean, "read_watermark", return_value="fixture"))
+        stack.enter_context(patch.object(auto_clean.subprocess, "run", return_value=SimpleNamespace(
+            returncode=0, stdout="排上了：第 10 轮。", stderr="")))
+        stack.enter_context(patch.dict(os.environ, {"CONTEXT_ORGANIZE_WAIT_SEC": "8",
+                                                    "CONTEXT_ORGANIZE_GRACE_SEC": "15"}))
+        self.now = 0
+        stack.enter_context(patch.object(auto_clean.time, "monotonic", side_effect=lambda: self.now))
+        stack.enter_context(patch.object(auto_clean.time, "sleep", side_effect=self.advance))
+        self.on_sleep = lambda: None
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.executescript("""
+                CREATE TABLE run_data (id TEXT, rule TEXT, state TEXT, summary TEXT, error TEXT,
+                                       created_at TEXT, finished_at TEXT);
+                CREATE VIEW runs AS SELECT * FROM run_data;
+                CREATE TABLE run_events (run_id TEXT, event_id TEXT);
+                CREATE TABLE events (id TEXT, type TEXT, received_at TEXT);
+            """)
+            con.executemany("INSERT INTO run_data VALUES (?, ?, ?, ?, NULL, ?, ?)", [
+                ("10", auto_clean.COLLECT_RULE, "done", "收集完成", "start", "finish"),
+                ("100", auto_clean.COLLECT_RULE, "cancelled", "其他收集", "start", "other"),
+                ("9", auto_clean.ORGANIZE_RULE, "done", "上轮已完成", "old", None),
+                ("999", auto_clean.ORGANIZE_RULE, "failed", "不相关", "later", None),
+            ])
+            con.executemany("INSERT INTO events VALUES (?, 'context.collected', ?)",
+                            [("old-event", "old"), ("other-event", "other")])
+            con.executemany("INSERT INTO run_events VALUES (?, ?)",
+                            [("9", "old-event"), ("999", "other-event")])
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.on_sleep()
+
+    def add_organize(self, state):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("INSERT INTO events VALUES ('current-event', 'context.collected', 'finish')")
+            con.execute("INSERT INTO run_events VALUES ('11', 'current-event')")
+            con.execute("INSERT INTO run_data VALUES ('11', ?, ?, NULL, NULL, 'finish', NULL)",
+                        (auto_clean.ORGANIZE_RULE, state))
+
+    def test_waits_for_correlated_organize_success(self):
+        self.add_organize("claimed")
+
+        def finish():
+            with closing(sqlite3.connect(self.db)) as con, con:
+                con.execute("UPDATE run_data SET state='done' WHERE id='11'")
+
+        self.on_sleep = finish
+        report = auto_clean.trigger_context_sync()
+        self.assertEqual(report["run_id"], 10)
+        self.assertEqual(self.now, 2)
+        self.assertNotIn("organize_skip_reason", report)
+
+    def test_organize_failure_unknown_and_timeout_protect_agy(self):
+        for state, reason, elapsed in (("failed", "失败", 0), ("cancelled", "失败", 0),
+                                       ("unknown", "状态不明", 0), ("claimed", "超时", 8)):
+            with self.subTest(state=state):
+                with closing(sqlite3.connect(self.db)) as con, con:
+                    con.execute("DELETE FROM run_data WHERE id='11'")
+                    con.execute("DELETE FROM run_events WHERE run_id='11'")
+                    con.execute("DELETE FROM events WHERE id='current-event'")
+                self.now = 0
+                self.add_organize(state)
+                report = auto_clean.trigger_context_sync()
+                self.assertTrue(report["ok"])
+                self.assertIn(reason, report["organize_skip_reason"])
+                self.assertEqual(self.now, elapsed)
+
+    def test_no_correlated_organize_continues_after_grace(self):
+        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_WAIT_SEC": "900"}):
+            report = auto_clean.trigger_context_sync()
+        self.assertNotIn("organize_skip_reason", report)
+        self.assertEqual(self.now, 15)
+
+    def test_old_organize_and_delayed_current_run_are_both_awaited(self):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("UPDATE run_data SET state='claimed' WHERE id='9'")
+
+        def advance_runs():
+            if self.now == 2:
+                self.add_organize("queued")
+            with closing(sqlite3.connect(self.db)) as con, con:
+                if self.now == 4:
+                    con.execute("UPDATE run_data SET state='done' WHERE id='11'")
+                if self.now == 6:
+                    con.execute("UPDATE run_data SET state='done' WHERE id='9'")
+
+        self.on_sleep = advance_runs
+        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_GRACE_SEC": "1"}):
+            report = auto_clean.trigger_context_sync()
+        self.assertNotIn("organize_skip_reason", report)
+        self.assertEqual(self.now, 6)
+
+    def test_custom_grace_without_organize(self):
+        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_GRACE_SEC": "3"}):
+            report = auto_clean.trigger_context_sync()
+        self.assertNotIn("organize_skip_reason", report)
+        self.assertEqual(self.now, 3)
+
+    def test_organize_database_failure_is_conservative(self):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("DROP TABLE run_events")
+        self.assertIn("状态不明", auto_clean.trigger_context_sync()["organize_skip_reason"])
+
+
+class TestCleanupReport(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(auto_clean, "check_organize_health", return_value=None))
+        self.sync = stack.enter_context(patch.object(auto_clean, "trigger_context_sync", return_value={"ok": True}))
+        self.ps = stack.enter_context(patch.object(auto_clean.agent_registry, "_ps_table", return_value={}))
+        stack.enter_context(patch.object(auto_clean.time, "time", return_value=2000))
+        stack.enter_context(patch.object(auto_clean, "CONTEXT_STATE", self.home / "context_state.json"))
+        self.guards = stack.enter_context(patch.object(auto_clean.guard, "record"))
+        stack.enter_context(patch.object(auto_clean.guard, "check", return_value={"ok": True}))
+        self.agents = {"zcode"}
+        stack.enter_context(patch.object(auto_clean.agent_registry, "is_installed",
+                                        side_effect=lambda spec: spec.key in self.agents))
+        self.collect = stack.enter_context(patch.object(residue, "collect_agent", return_value=residue.empty_collect()))
+        self.clean = stack.enter_context(patch.object(residue, "clean_agent"))
+        self.delete = stack.enter_context(patch.object(residue, "delete_cli_session"))
+
+    def fixture_items(self):
+        entries = []
+        for name in ("good", "failed"):
+            path = self.home / name
+            path.write_bytes(b"test bytes")
+            entries.append(residue.make("zcode", name, "satellite", name, 99, True, residue.path_target(path)))
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries,
+                                     "cli_sessions": [{"id": "old", "mtime": 100, "size": 12}]}
+        return entries
+
+    def test_legacy_and_current_result_counts(self):
+        entries = self.fixture_items()
+        failed = [{"rid": entries[1]["rid"], "error": "OSError"}]
+        for legacy, failures, expected_bytes, expected_sessions in (
+            (True, [], 2 * 99 + 12, 1),
+            (True, failed, 99, 0),
+            (False, [], 20 + 7, 1),
+            (False, failed, 10 + 3, 0),
+        ):
+            with self.subTest(legacy=legacy, failures=failures):
+                self.clean.return_value = {"cleaned": 1 if failures else 2, "failed": failures}
+                self.delete.return_value = {"cleaned": 0 if failures else 1, "failed": failures}
+                if not legacy:
+                    self.clean.return_value["freed"] = 10 if failures else 20
+                    self.delete.return_value["freed"] = 3 if failures else 7
+                report = auto_clean.run_clean()
+                totals = report["totals"]
+                self.assertEqual(totals["residues_cleaned"], self.clean.return_value["cleaned"])
+                self.assertEqual(totals["sessions_deleted"], expected_sessions)
+                self.assertEqual(totals["bytes_freed"], expected_bytes)
+                self.assertIn("ZCode", auto_clean.render_markdown(report))
+
+    def test_rm_and_trash_measure_only_successful_file_removals(self):
+        for mode in ("rm", "trash"):
+            with self.subTest(mode=mode):
+                entries = self.fixture_items()
+                # 同一路径重复出现，以及其余路径的操作失败。
+                items = [entries[0], entries[1], entries[0]]
+                outcomes = []
+
+                def clean(_key, _items, mode):
+                    result = residue.make_result()
+                    residue.clean_path_residues(items, mode, result)
+                    outcomes.append(result)
+                    return result
+
+                def remove(path):
+                    if path.name == "failed":
+                        raise PermissionError
+                    path.unlink()
+
+                self.clean.side_effect = clean
+                self.delete.return_value = {"cleaned": 1, "freed": 0, "failed": []}
+                primitive = "hard_delete" if mode == "rm" else "move_to_trash"
+                with patch.object(agent_delete, primitive, side_effect=remove):
+                    report = auto_clean.run_clean(mode=mode)
+                self.assertEqual(report["totals"]["residues_cleaned"], 1)
+                self.assertEqual(report["totals"]["bytes_freed"], 10)
+                self.assertEqual(outcomes[0]["trashed_bytes"], 10 if mode == "trash" else 0)
+                self.assertTrue((self.home / "failed").exists())
+
+    def test_successful_path_clean_matches_dry_run_in_both_modes(self):
+        for mode in ("rm", "trash"):
+            with self.subTest(mode=mode):
+                items = self.fixture_items()
+                self.collect.return_value["cli_sessions"] = []
+                for item in items:
+                    item["size"] = Path(item["target"]["path"]).stat().st_size
+
+                def clean(_key, candidates, mode):
+                    result = residue.make_result()
+                    residue.clean_path_residues(candidates, mode, result)
+                    return result
+
+                self.clean.side_effect = clean
+                preview = auto_clean.run_clean(dry_run=True)
+                with patch.object(agent_delete, "move_to_trash", side_effect=Path.unlink):
+                    actual = auto_clean.run_clean(mode=mode)
+                self.assertEqual(actual["totals"], preview["totals"])
+
+    def test_dry_run_and_skip_sync_never_wait(self):
+        self.fixture_items()
+        self.delete.return_value = {"cleaned": 1, "freed": 12, "failed": []}
+        auto_clean.CONTEXT_STATE.write_text(json.dumps({"_since": 1000}))
+        with patch.object(auto_clean, "_wait_for_organize") as wait:
+            dry = auto_clean.run_clean(dry_run=True)
+            self.clean.assert_not_called()
+            self.delete.assert_not_called()
+            self.assertEqual(dry["totals"]["residues_cleaned"], 2)
+            self.assertEqual(dry["totals"]["bytes_freed"], 210)
+            auto_clean.run_clean(skip_sync=True)
+            wait.assert_not_called()
+        self.sync.assert_not_called()
+        self.assertEqual(self.ps.call_count, 2)
+
+    def test_skip_sync_watermark_boundary_and_missing_watermark(self):
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "older", "mtime": 900.1, "size": 1},
+            {"id": "equal", "mtime": 900.5, "size": 1},
+            {"id": "newer", "mtime": 1000, "size": 1},
+            {"id": "unknown", "mtime": 0, "size": 1},
+        ]}
+        self.delete.return_value = {"cleaned": 1, "freed": 1, "failed": []}
+        missing = auto_clean.run_clean(skip_sync=True)
+        self.delete.assert_not_called()
+        self.assertIn("水位线不可读", auto_clean.render_markdown(missing))
+        auto_clean.CONTEXT_STATE.write_text(json.dumps({"_since": 900.5}))
+        report = auto_clean.run_clean(skip_sync=True)
+        self.delete.assert_called_once_with("zcode", "older", mode="rm")
+        self.assertIn("3 个会话水位线之后有改动或时间不明", auto_clean.render_markdown(report))
+
+    def test_context_state_path_fallback_and_override(self):
+        work = self.home / "tools/work-autoloop/var/context_state.json"
+        personal = self.home / "Projects/active/jiyi-autoloop/var/context_state.json"
+        with patch.dict(os.environ, {"CONTEXT_STATE_FILE": ""}):
+            work.parent.mkdir(parents=True)
+            work.touch()
+            self.assertEqual(auto_clean._context_state_path(self.home), work)
+            personal.parent.mkdir(parents=True)
+            personal.touch()
+            self.assertEqual(auto_clean._context_state_path(self.home), personal)
+        with patch.dict(os.environ, {"CONTEXT_STATE_FILE": str(work)}):
+            self.assertEqual(auto_clean._context_state_path(self.home), work)
+
+    def test_recent_organize_session_is_protected_after_success(self):
+        self.agents = {"antigravity_cli"}
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "organize", "mtime": 1500, "size": 1},
+            {"id": "older", "mtime": 100, "size": 1},
+        ]}
+        self.delete.return_value = {"cleaned": 1, "freed": 1, "failed": []}
+        report = auto_clean.run_clean()
+        self.delete.assert_called_once_with("antigravity_cli", "older", mode="rm")
+        self.assertIn("1 个 10 分钟内活跃会话已保护", auto_clean.render_markdown(report))
+
+    def test_organize_failure_skips_only_agy(self):
+        self.agents.add("antigravity_cli")
+        self.fixture_items()
+        self.sync.return_value["organize_skip_reason"] = "整理失败"
+        self.clean.return_value = {"cleaned": 2, "freed": 20, "failed": []}
+        self.delete.return_value = {"cleaned": 1, "freed": 12, "failed": []}
+        report = auto_clean.run_clean()
+        self.assertEqual(self.clean.call_args.args[0], "zcode")
+        self.clean.assert_called_once()
+        self.delete.assert_called_once_with("zcode", "old", mode="rm")
+        self.assertEqual(report["totals"]["bytes_freed"], 32)
+        self.assertIn("整理失败", auto_clean.render_markdown(report))
+        self.ps.assert_called_once()
+
+    def test_clean_and_session_exceptions_do_not_abort_other_agents_or_sessions(self):
+        self.agents.add("cursor")
+        self.fixture_items()
+        self.collect.return_value["cli_sessions"].append({"id": "other", "mtime": 100, "size": 1})
+        self.clean.side_effect = [ValueError, {"cleaned": 2, "freed": 20}]
+        self.delete.side_effect = [OSError, *[{"cleaned": 1, "freed": 1}] * 3]
+        report = auto_clean.run_clean()
+        self.assertEqual(report["totals"]["sessions_deleted"], 3)
+        self.assertEqual(report["totals"]["residues_cleaned"], 2)
+        self.assertEqual(report["totals"]["bytes_freed"], 23)
+        self.assertEqual(report["agents"][0]["failed"], 2)
+        self.assertIn("残留清理失败", auto_clean.render_markdown(report))
+        self.assertIn("无界面会话删除失败", auto_clean.render_markdown(report))
 
 
 if __name__ == "__main__":

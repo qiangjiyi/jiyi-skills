@@ -227,10 +227,13 @@ def collect(home: Path = residue.HOME) -> dict:
 def clean(residues: list[dict], mode: str = "rm") -> dict:
     result = residue.make_result()
     residue.clean_path_residues(residues, mode, result)
-    agent_delete.prune_empty_dirs(
+    size = agent_delete.prune_empty_dirs(
         agent_delete.prune_roots()[KEY], mode, result["removed"],
         agent_delete._claude_live_sids(), agent_delete._claude_live_memory_dirs(),
     )
+    result["freed"] += size
+    if mode == "trash":
+        result["trashed_bytes"] += size
     return result
 
 
@@ -246,8 +249,6 @@ def delete_cli_session(session_id: str, mode: str = "rm") -> dict:
         raise ValueError("会话 10 分钟内仍有活动")
     root = home / ".claude"
     result = residue.make_result()
-    paths = agent_delete._claude_session_paths(root, session["project_id"], session_id)
-    sizes = {str(path): dir_size(path) for path in paths}
     todos = [_path_residue(path, session_id) for path in _todos(root, session_id)]
     # 已归档旁支还要删桌面索引，否则桌面版仍把它当存活会话；重读一次，不信任 collect 之前的状态。
     desktop_live, _ = desktop_session_ids(home)
@@ -265,8 +266,8 @@ def delete_cli_session(session_id: str, mode: str = "rm") -> dict:
     result["removed"].extend(deleted["removed"])
     result["hard_deleted"] = deleted.get("history_rows", 0)
     result["cleaned"] = len(deleted["removed"]) + result["hard_deleted"]
-    if mode == "trash":
-        result["trashed_bytes"] = sum(sizes.get(path, 0) for path in deleted["removed"])
+    result["freed"] = deleted.get("freed", 0)
+    result["trashed_bytes"] = deleted.get("trashed_bytes", 0)
     for _ in deleted.get("errors", []):
         result["failed"].append({"rid": f"{KEY}:session:{session_id}", "error": "会话文件删除失败"})
     residue.clean_path_residues(todos, mode, result)

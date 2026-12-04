@@ -504,7 +504,7 @@ class CollectorTests(CodexFixture):
 
         def prune(roots, *args, **kwargs):
             roots_seen.extend(roots)
-            original(roots, *args, **kwargs)
+            return original(roots, *args, **kwargs)
 
         with mock.patch.object(agent_delete, "prune_empty_dirs", side_effect=prune):
             collector.clean(entries, "rm")
@@ -722,7 +722,7 @@ class CliSessionTests(CodexFixture):
 
     def test_default_rm_mode_and_merged_counts(self):
         expected = residue.make_result()
-        expected.update(removed=["/fixture/removed"], trashed_bytes=123, hard_deleted=7,
+        expected.update(removed=["/fixture/removed"], freed=123, trashed_bytes=123, hard_deleted=7,
                         cleaned=9, failed=[{"rid": "/fixture/path", "error": "OSError"}])
         with mock.patch.object(collector, "clean", return_value=expected) as clean:
             result = collector.delete_cli_session(GONE, home=self.home)
@@ -730,7 +730,8 @@ class CliSessionTests(CodexFixture):
         self.assertEqual(mode, "rm")
         self.assertTrue(entries)
         self.assertEqual({item["session_id"] for item in entries}, {GONE})
-        self.assertEqual(result, {**expected, "hard_deleted": 15, "cleaned": 17})
+        self.assertGreater(result["freed"], expected["freed"])
+        self.assertEqual(result, {**expected, "freed": result["freed"], "hard_deleted": 15, "cleaned": 17})
 
     def test_trash_moves_files_and_counts_bytes_without_touching_real_trash(self):
         trash = self.home / "fixture-trash"

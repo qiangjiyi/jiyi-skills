@@ -1,10 +1,12 @@
 """T3 Code（agents_t3code）扫描、残留收集、清理与门禁单元测试。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -196,6 +198,91 @@ class TestT3Code(unittest.TestCase):
             self.assertTrue((root / "attachments" / f"{LIVE_TID}-att1.png").is_file())
             self.assertTrue((root / "settings.json").is_file())
 
+    def test_pending_antigravity_id_uses_payload(self):
+        for payload, keep_orphan in (
+            (json.dumps({"nativeThreadRef": {"nativeId": LIVE_AG_UUID.upper()}}), False),
+            ('{"nativeThreadRef":', True),
+            (json.dumps({"nativeThreadRef": {"nativeId": "not-a-uuid"}}), True),
+        ):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                root = _seed_t3_home(home)
+                with closing(sqlite3.connect(root / "statev2.sqlite")) as con, con:
+                    con.execute("ALTER TABLE orchestration_v2_projection_provider_threads ADD payload_json TEXT")
+                    con.execute("UPDATE orchestration_v2_projection_provider_threads "
+                                "SET provider_thread_id='pending%3ARun%3A123', payload_json=? WHERE thread_id=?",
+                                (payload, LIVE_TID))
+                items = agents_t3code.collect(home)["residues"]
+                self.assertFalse(any(LIVE_AG_UUID in item["location"] for item in items))
+                with mock.patch.object(agent_registry, "require_closed"):
+                    result = agents_t3code.clean(items)
+                self.assertEqual(result["failed"], [])
+                conv = root / "providers/antigravity/hash01/antigravity-acp/conversations"
+                self.assertTrue((conv / f"{LIVE_AG_UUID}.db").exists())
+                self.assertEqual((conv / f"{ORPHAN_AG_UUID}.db").exists(), keep_orphan)
+                self.assertFalse((root / "logs/server.trace.ndjson.1").exists())
+
+    def test_acp_clean_rechecks_provider_mapping_even_when_thread_ids_are_unchanged(self):
+        for payload in (json.dumps({"nativeThreadRef": {"nativeId": ORPHAN_AG_UUID}}), "broken"):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                root = _seed_t3_home(home)
+                items = agents_t3code.collect(home)["residues"]
+                with closing(sqlite3.connect(root / "statev2.sqlite")) as con, con:
+                    con.execute("ALTER TABLE orchestration_v2_projection_provider_threads ADD payload_json TEXT")
+                    con.execute("UPDATE orchestration_v2_projection_provider_threads SET provider_thread_id='pending', payload_json=? "
+                                "WHERE thread_id=?", (payload, LIVE_TID))
+                with mock.patch.object(agent_registry, "require_closed"):
+                    agents_t3code.clean(items)
+                conv = root / "providers/antigravity/hash01/antigravity-acp/conversations"
+                self.assertTrue((conv / f"{ORPHAN_AG_UUID}.db").exists())
+
+    def test_legacy_antigravity_id_survives_bad_optional_payload(self):
+        for provider_id in (LIVE_AG_UUID, f"provider:antigravity:native-thread:{LIVE_AG_UUID}"):
+            with self.subTest(provider_id=provider_id), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                root = _seed_t3_home(home)
+                with closing(sqlite3.connect(root / "statev2.sqlite")) as con, con:
+                    con.execute("ALTER TABLE orchestration_v2_projection_provider_threads ADD payload_json TEXT")
+                    con.execute("UPDATE orchestration_v2_projection_provider_threads "
+                                "SET provider_thread_id=?, payload_json='broken' WHERE thread_id=?",
+                                (provider_id, LIVE_TID))
+                paths = [item["location"] for item in agents_t3code.collect(home)["residues"]]
+                self.assertFalse(any(LIVE_AG_UUID in path for path in paths))
+                self.assertTrue(any(ORPHAN_AG_UUID in path for path in paths))
+
+    def test_v2_thread_projections_remove_only_nonlive_rows(self):
+        tables = ["orchestration_v2_projection_" + suffix for suffix in (
+            "checkpoints", "checkpoint_scopes", "messages", "nodes",
+            "provider_sessions", "provider_session_bindings", "provider_turns",
+            "run_attempts", "runs", "turn_items",
+            "thread_item_counts", "turn_item_counts",
+        )] + ["orchestration_v2_turn_item_positions"]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(agent_registry, "require_closed"):
+            home = Path(td)
+            root = _seed_t3_home(home)
+            db = root / "statev2.sqlite"
+            with closing(sqlite3.connect(db)) as con, con:
+                for table in tables:
+                    con.execute(f"CREATE TABLE {table} (thread_id TEXT, payload BLOB)")
+                    con.executemany(f"INSERT INTO {table} VALUES (?, ?)",
+                                    [(tid, b"data") for tid in (LIVE_TID, DEL_TID, "missing-thread")])
+                con.execute("CREATE TABLE orchestration_v2_projection_metadata (projection_name TEXT)")
+                con.execute("INSERT INTO orchestration_v2_projection_metadata VALUES ('global')")
+            items = [r for r in agents_t3code.collect(home)["residues"]
+                     if r["target"].get("table") in tables]
+            self.assertEqual(len(items), 2 * len(tables))
+            result = agents_t3code.clean(items + items)
+            self.assertEqual(result["failed"], [])
+            self.assertEqual(result["cleaned"], len(items))
+            self.assertEqual(result["freed"], sum(item["size"] for item in items))
+            self.assertEqual(agents_t3code.clean(items)["freed"], 0)
+            with closing(sqlite3.connect(db)) as con:
+                for table in tables:
+                    self.assertEqual(con.execute(f"SELECT * FROM {table}").fetchall(), [(LIVE_TID, b"data")])
+                self.assertEqual(con.execute("SELECT * FROM orchestration_v2_projection_metadata").fetchall(),
+                                 [("global",)])
+
     def test_clean_blocked_when_running_or_live_changed(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -225,6 +312,33 @@ class TestT3Code(unittest.TestCase):
             (home / ".t3" / "userdata").mkdir(parents=True)
             got = agents_t3code.collect(home)
             self.assertFalse(got["read_ok"])
+
+    def test_t3_app_gate_matches_only_bundle_executable(self):
+        marker = "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"
+        app = agent_registry.T3CODE
+        for command in (marker, marker.replace(" (Beta)", ""), '"' + marker + '" --flag'):
+            with self.subTest(command=command):
+                self.assertTrue(agent_registry.app_running(app, {123: (1, command)}))
+        for command in (f"/bin/zsh -lc {marker}", f"python3 trace {marker}",
+                        f"/usr/bin/python3 --path={marker}", "/Applications/T3 Code helper"):
+            with self.subTest(command=command):
+                self.assertFalse(agent_registry.app_running(app, {123: (1, command)}))
+
+    def test_isolated_t3_acp_does_not_block_standalone_agy_cleanup(self):
+        for flags in (
+            "--gemini-dir /Users/me/.t3/userdata/providers/antigravity/acp",
+            '--gemini-dir="/Users/Me Myself/.t3/userdata/providers/antigravity/acp"',
+        ):
+            table = {123: (1, f"/Users/me/.local/bin/agy acp {flags}")}
+            self.assertFalse(agent_registry.cli_processes_running("antigravity_cli", table))
+            table[124] = (1, "agy --gemini-dir /tmp/independent")
+            self.assertTrue(agent_registry.cli_processes_running("antigravity_cli", table))
+        for command in (
+            "agy acp --gemini-dir /tmp/independent --path /Users/me/.t3/userdata/acp",
+            "agy --gemini-dir /Users/me/.t3/userdata/acp",
+            "agy acp --gemini-dir /Users/me/prefix.t3/userdata/acp",
+        ):
+            self.assertTrue(agent_registry.cli_processes_running("antigravity_cli", {123: (1, command)}))
 
     def test_detect_host_recognizes_t3code(self):
         chain = [

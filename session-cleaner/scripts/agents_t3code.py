@@ -20,7 +20,7 @@
 """
 from __future__ import annotations
 
-import os
+import json
 import re
 import sqlite3
 from datetime import datetime
@@ -36,12 +36,26 @@ ROOT = c.HOME / ".t3" / "userdata"
 # statev2.sqlite 中需要清理已删会话墓碑/孤儿行的白名单表：
 # (表名, 关联 thread_id 的列名, 附加过滤条件或 None)
 DB_TABLES: tuple[tuple[str, str, str | None], ...] = (
-    ("orchestration_v2_projection_threads", "thread_id", "deleted_at IS NOT NULL"),
+    # 先删正文和 turn_items，让 SQLite 触发器维护 FTS 和计数，再清剩余计数及墓碑。
+    ("orchestration_v2_projection_messages", "thread_id", None),
+    ("orchestration_v2_projection_turn_items", "thread_id", None),
+    ("orchestration_v2_projection_runs", "thread_id", None),
+    ("orchestration_v2_projection_turn_item_counts", "thread_id", None),
+    ("orchestration_v2_projection_thread_item_counts", "thread_id", None),
+    ("orchestration_v2_turn_item_positions", "thread_id", None),
+    ("orchestration_v2_projection_checkpoints", "thread_id", None),
+    ("orchestration_v2_projection_checkpoint_scopes", "thread_id", None),
+    ("orchestration_v2_projection_nodes", "thread_id", None),
+    ("orchestration_v2_projection_provider_session_bindings", "thread_id", None),
+    ("orchestration_v2_projection_provider_sessions", "thread_id", None),
+    ("orchestration_v2_projection_provider_turns", "thread_id", None),
+    ("orchestration_v2_projection_run_attempts", "thread_id", None),
     ("provider_session_runtime", "thread_id", None),
     ("orchestration_v2_projection_provider_threads", "thread_id", None),
     ("orchestration_events", "stream_id", "aggregate_kind = 'thread'"),
     ("orchestration_command_receipts", "aggregate_id", "aggregate_kind = 'thread'"),
     ("orchestration_v2_effect_outbox", "thread_id", None),
+    ("orchestration_v2_projection_threads", "thread_id", "deleted_at IS NOT NULL"),
 )
 
 _NATIVE_AG_RE = re.compile(
@@ -96,6 +110,45 @@ def _table_columns(con: sqlite3.Connection, table: str) -> list[str]:
     return [row[1] for row in con.execute(f'PRAGMA table_info("{table}")')]
 
 
+def _live_antigravity_ids(con: sqlite3.Connection, live_threads: dict) -> set[str] | None:
+    table = "orchestration_v2_projection_provider_threads"
+    columns = _table_columns(con, table)
+    if not {"thread_id", "provider", "provider_thread_id"} <= set(columns):
+        return None
+    has_payload = "payload_json" in columns
+    payload_col = "payload_json" if has_payload else "NULL"
+    ids = set()
+    for tid, ptid, raw in con.execute(
+        f"SELECT thread_id, provider_thread_id, {payload_col} FROM {table} "
+        "WHERE provider = 'antigravity'"
+    ):
+        if tid not in live_threads:
+            continue
+        legacy = _NATIVE_AG_RE.search(ptid) if isinstance(ptid, str) else None
+        native_id = ptid if isinstance(ptid, str) and c.UUID_RE.fullmatch(ptid) else None
+        payload_id = None
+        if has_payload:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                payload = None
+            ref = payload.get("nativeThreadRef") if isinstance(payload, dict) else None
+            if isinstance(ref, dict):
+                value = ref.get("nativeId")
+                if isinstance(value, str) and c.UUID_RE.fullmatch(value):
+                    payload_id = value
+        if payload_id:
+            ids.add(payload_id.lower())
+        if native_id:
+            ids.add(native_id.lower())
+        if legacy:
+            ids.add(legacy[1].lower())
+        if not payload_id and not native_id and not legacy:
+            # 占位 ID 无法归属时，不能证明任何 ACP 文件是孤儿。
+            return None
+    return ids
+
+
 def _read_state(root: Path) -> dict | None:
     """只读 statev2.sqlite，返回存活/已删会话与内置 Antigravity 存活 UUID 集合。
 
@@ -104,10 +157,13 @@ def _read_state(root: Path) -> dict | None:
     db = root / "statev2.sqlite"
     if not _safe_path(db, root) or not db.is_file():
         return None
-    con = c.ro_connect(db)
-    if con is None:
-        return None
     try:
+        con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("BEGIN")
         if not c.table_exists(con, "orchestration_v2_projection_threads"):
             return None
         tcols = set(_table_columns(con, "orchestration_v2_projection_threads"))
@@ -143,27 +199,12 @@ def _read_state(root: Path) -> dict | None:
                     d = dict(r)
                     projects[d["project_id"]] = d
 
-        live_ag_ids: set[str] | None = None
-        if c.table_exists(con, "orchestration_v2_projection_provider_threads"):
-            ptcols = set(_table_columns(con, "orchestration_v2_projection_provider_threads"))
-            if {"thread_id", "provider", "provider_thread_id"} <= ptcols:
-                live_ag_ids = set()
-                for tid, prov, ptid in con.execute(
-                    "SELECT thread_id, provider, provider_thread_id "
-                    "FROM orchestration_v2_projection_provider_threads "
-                    "WHERE provider = 'antigravity'"
-                ):
-                    if tid in live_threads and isinstance(ptid, str):
-                        m = _NATIVE_AG_RE.search(ptid)
-                        if m:
-                            live_ag_ids.add(m.group(1).lower())
-
         return {
             "db": db,
             "live_threads": live_threads,
             "deleted_threads": deleted_threads,
             "projects": projects,
-            "live_ag_ids": live_ag_ids,
+            "live_ag_ids": _live_antigravity_ids(con, live_threads),
         }
     except sqlite3.Error:
         return None
@@ -188,9 +229,9 @@ def _db_residue_rows(db: Path, live_ids: set[str]) -> list[tuple[str, str, str, 
                 continue
             if extra_where and "aggregate_kind" in extra_where and "aggregate_kind" not in cols:
                 continue
-            quoted = ['"' + col.replace('"', '""') + '"' for col in cols]
-            sizes = " + ".join(f"coalesce(length(CAST({col} AS BLOB)), 0)" for col in quoted)
-            where = f'"{id_col}" IS NOT NULL'
+            sizes = residue.sqlite_row_size(cols)
+            where = (f'"{id_col}" NOT IN (SELECT thread_id FROM orchestration_v2_projection_threads '
+                     "WHERE deleted_at IS NULL AND thread_id IS NOT NULL)")
             if extra_where:
                 where = f"{where} AND ({extra_where})"
             q = f'SELECT "{id_col}", sum({sizes}) FROM "{table}" WHERE {where} GROUP BY "{id_col}"'
@@ -417,12 +458,13 @@ def collect(home: Path = c.HOME) -> dict:
     }
 
 
-def _check_live_unchanged(root: Path, expected: set[str]) -> None:
+def _check_live_unchanged(root: Path, expected: set[str]) -> dict:
     state = _read_state(root)
     if state is None:
         raise ValueError("T3 Code 存活集合不可读")
     if set(state["live_threads"]) != expected:
         raise ValueError("T3 Code 会话列表在扫描后已变化，请重新扫描后再清理")
+    return state
 
 
 def _clean_db(db: Path, items: list[dict], root: Path, live: set[str], result: dict) -> None:
@@ -432,10 +474,14 @@ def _clean_db(db: Path, items: list[dict], root: Path, live: set[str], result: d
         con.execute("BEGIN IMMEDIATE")
         _check_live_unchanged(root, live)
         counts = []
-        for item in items:
+        freed = 0
+        order = {table: n for n, table in enumerate(allowed)}
+        for item in sorted(items, key=lambda r: order.get(r["target"]["table"], -1)):
             table = item["target"]["table"]
             if table not in allowed:
                 raise ValueError(f"未知 T3 Code 表：{table}")
+            if item["session_id"] in live:
+                continue
             id_col, extra_where = allowed[table]
             if not c.table_exists(con, table):
                 counts.append(0)
@@ -443,12 +489,14 @@ def _clean_db(db: Path, items: list[dict], root: Path, live: set[str], result: d
             where = f'"{id_col}" = ?'
             if extra_where:
                 where = f"{where} AND ({extra_where})"
-            n = con.execute(f'DELETE FROM "{table}" WHERE {where}', (item["session_id"],)).rowcount
+            n, size = residue.delete_sqlite_rows(con, table, where, (item["session_id"],))
             counts.append(n)
+            freed += size
         _check_live_unchanged(root, live)
         con.commit()
         result["cleaned"] += sum(n > 0 for n in counts)
         result["hard_deleted"] += sum(counts)
+        result["freed"] += freed
     except BaseException:
         con.rollback()
         raise
@@ -472,11 +520,12 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
         return result
 
     homes = {Path(r["target"]["home"]) for r in todo}
+    states = {}
     for home in homes:
         live = _snapshots.get(str(home))
         if live is None:
             raise ValueError("请先重新扫描 T3 Code 残留")
-        _check_live_unchanged(home / ".t3" / "userdata", live)
+        states[home] = _check_live_unchanged(home / ".t3" / "userdata", live)
 
     for home in sorted(homes):
         root = home / ".t3" / "userdata"
@@ -488,6 +537,11 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
             path = Path(r["target"]["path"])
             if not _safe_path(path, root):
                 raise ValueError("T3 Code 路径越界或包含符号链接")
+            parts = path.relative_to(root).parts
+            if parts[:2] == ("providers", "antigravity"):
+                ids = states[home]["live_ag_ids"]
+                if ids is None or r["session_id"] in ids:
+                    continue
             if r["session_id"] is None or r["session_id"] not in live:
                 selected.append(r)
 

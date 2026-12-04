@@ -108,6 +108,7 @@ def make_result() -> dict:
     """clean() / delete_cli_session() 的返回结构。"""
     return {
         "cleaned": 0,          # 成功处理的残留条目数
+        "freed": 0,            # 移除的文件/记录字节数，SQLite 页可由数据库复用
         "trashed_bytes": 0,    # 进废纸篓的字节数（仅 mode="trash"；默认硬删时为 0）
         "hard_deleted": 0,     # 硬删的行 / 条目数
         "removed": [],         # 被移走 / 删除的路径
@@ -128,13 +129,31 @@ def clean_path_residues(residues: list[dict], mode: str, result: dict) -> list[d
             rest.append(r)
             continue
         try:
-            remove_path(Path(t["path"]), mode, result["removed"])
+            count = len(result["removed"])
+            size = remove_path(Path(t["path"]), mode, result["removed"])
+            if len(result["removed"]) == count:
+                continue
             result["cleaned"] += 1
+            result["freed"] += size
             if mode == "trash":
-                result["trashed_bytes"] += r["size"]
+                result["trashed_bytes"] += size
         except Exception as e:  # 单条失败不中断
             result["failed"].append({"rid": r["rid"], "error": e.__class__.__name__})
     return rest
+
+
+def sqlite_row_size(columns: list[str]) -> str:
+    quoted = ['"' + col.replace('"', '""') + '"' for col in columns]
+    return " + ".join(f"coalesce(length(CAST({col} AS BLOB)), 0)" for col in quoted)
+
+
+def delete_sqlite_rows(con, table: str, where: str, args: tuple | list) -> tuple[int, int]:
+    """返回直接删除的行数和内容大小。调用方只在事务提交后累计。"""
+    columns = [row[1] for row in con.execute(f'PRAGMA table_info("{table}")')]
+    deleted = con.execute(f'DELETE FROM "{table}" WHERE {where} RETURNING {sqlite_row_size(columns)}',
+                          args)
+    size = sum(row[0] for row in deleted)
+    return deleted.rowcount, size
 
 
 def _module(key: str):

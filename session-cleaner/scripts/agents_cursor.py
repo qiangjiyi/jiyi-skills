@@ -27,6 +27,7 @@ from urllib.parse import unquote, urlparse
 
 import agent_common as c
 import agent_registry
+import residue
 
 KEY = "cursor"
 DOT = c.HOME / ".cursor"
@@ -207,16 +208,21 @@ def _expand_subagents(con, cids: set) -> set:
 def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list, db_rows: dict, gate: bool):
     if gate:
         agent_registry.require_closed(KEY)
+    file_bytes = db_bytes = 0
     con = sqlite3.connect(p["state"], timeout=3)
     try:
+        con.execute("BEGIN IMMEDIATE")
         cids = _expand_subagents(con, cids)
         kv = 0
         for cid in cids:
             for pre in KV_PREFIXES:
-                kv += con.execute("DELETE FROM cursorDiskKV WHERE key=? OR key LIKE ?",
-                                  (f"{pre}:{cid}", f"{pre}:{cid}:%")).rowcount
+                n, size = residue.delete_sqlite_rows(con, "cursorDiskKV", "key=? OR key LIKE ?",
+                                                     (f"{pre}:{cid}", f"{pre}:{cid}:%"))
+                kv += n
+                db_bytes += size
         q = ",".join("?" * len(cids))
-        hdr = con.execute(f"DELETE FROM composerHeaders WHERE composerId IN ({q})", list(cids)).rowcount
+        hdr, size = residue.delete_sqlite_rows(con, "composerHeaders", f"composerId IN ({q})", list(cids))
+        db_bytes += size
         con.commit()
         db_rows["state.vscdb:cursorDiskKV"] = kv
         db_rows["state.vscdb:composerHeaders"] = hdr
@@ -226,29 +232,36 @@ def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list, db_r
         try:
             s = sqlite3.connect(p["search"], timeout=3)
             try:
+                s.execute("BEGIN IMMEDIATE")
+                search_bytes = 0
                 q = ",".join("?" * len(cids))
                 if c.table_exists(s, "conversations"):
                     rowids = [r[0] for r in s.execute(
                         f"SELECT fts_rowid FROM conversations WHERE id IN ({q})", list(cids))]
                     if rowids:
                         s.execute(f"DELETE FROM conversation_fts WHERE rowid IN ({','.join('?' * len(rowids))})", rowids)
-                    db_rows["conversation-search.db:conversations"] = s.execute(
-                        f"DELETE FROM conversations WHERE id IN ({q})", list(cids)).rowcount
+                    n, search_bytes = residue.delete_sqlite_rows(s, "conversations", f"id IN ({q})", list(cids))
+                    db_rows["conversation-search.db:conversations"] = n
                 if c.table_exists(s, "conversation_search_candidates"):
-                    s.execute(f"DELETE FROM conversation_search_candidates WHERE id IN ({q})", list(cids))
+                    _, size = residue.delete_sqlite_rows(s, "conversation_search_candidates",
+                                                         f"id IN ({q})", list(cids))
+                    search_bytes += size
                 s.commit()
+                db_bytes += search_bytes
             finally:
                 s.close()
         except sqlite3.Error as e:
             errors.append(f"conversation-search.db: {e}")
     for cid in cids:
         for d in _transcript_dirs(p["projects"], cid):
-            c.safe_remove(d, mode, removed, errors)
+            file_bytes += c.safe_remove(d, mode, removed, errors)
+    return file_bytes, db_bytes
 
 
 def _delete_cli(sids: set, mode: str, p: dict, removed: list, errors: list):
     now_ms = int(time.time() * 1000)
     targets = []
+    file_bytes = 0
     for sid in sids:
         for chat in p["chats"].glob(f"*/{sid}"):
             try:
@@ -259,13 +272,15 @@ def _delete_cli(sids: set, mode: str, p: dict, removed: list, errors: list):
                 raise ValueError(f"CLI 会话 {sid} 最近 10 分钟内仍有活动（可能正在运行），已拒绝删除")
             targets.append(chat)
     for chat in targets:
-        c.safe_remove(chat, mode, removed, errors)
+        file_bytes += c.safe_remove(chat, mode, removed, errors)
         parent = chat.parent
         if parent.is_dir() and not any(x for x in parent.iterdir() if x.name not in c.JUNK_NAMES):
-            c.safe_remove(parent, mode, removed, errors)
+            file_bytes += c.safe_remove(parent, mode, removed, errors)
     for sid in sids:
         for d in _transcript_dirs(p["projects"], sid):
-            c.safe_remove(d, mode, removed, errors)
+            file_bytes += c.safe_remove(d, mode, removed, errors)
+
+    return file_bytes
 
 
 def delete(project_id: str, ids: list, mode: str, dot: Path = DOT, user: Path = USER,
@@ -273,16 +288,18 @@ def delete(project_id: str, ids: list, mode: str, dot: Path = DOT, user: Path = 
     p = _paths(dot, user)
     sids = {s for s in ids if isinstance(s, str) and c.UUID_RE.match(s)}
     removed, errors, db_rows = [], [], {}
+    file_bytes = db_bytes = 0
     if sids:
         if project_id.startswith("ide:"):
-            _delete_ide(sids, mode, p, removed, errors, db_rows, gate)
+            file_bytes, db_bytes = _delete_ide(sids, mode, p, removed, errors, db_rows, gate)
         elif project_id.startswith("cli:"):
-            _delete_cli(sids, mode, p, removed, errors)
+            file_bytes = _delete_cli(sids, mode, p, removed, errors)
         else:
             raise ValueError("未知的 Cursor 项目类型")
         # 收掉清空了的 agent-transcripts / 项目壳（只收空目录，mcp-auth.json 等文件天然保留）
         if p["projects"].is_dir():
             for at in p["projects"].glob("*/agent-transcripts"):
                 if at.is_dir() and not any(x for x in at.iterdir() if x.name not in c.JUNK_NAMES):
-                    c.safe_remove(at, mode, removed, errors)
-    return {"removed": removed, "errors": errors, "db_rows": db_rows}
+                    file_bytes += c.safe_remove(at, mode, removed, errors)
+    return {"removed": removed, "errors": errors, "db_rows": db_rows, "freed": file_bytes + db_bytes,
+            "trashed_bytes": file_bytes if mode == "trash" else 0}

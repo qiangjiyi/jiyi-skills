@@ -71,7 +71,7 @@ def table_exists(con, name: str) -> bool:
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def write_json_atomic(path: Path, obj, like_text: str | None = None) -> None:
+def write_json_atomic(path: Path, obj, like_text: str | None = None) -> int:
     """同目录临时文件 + os.replace。尽量保持原文件缩进风格（紧凑 / 缩进 2）。"""
     indent = 2 if (like_text or "").lstrip().startswith(("{\n", "[\n")) else None
     seps = None if indent else (",", ":")
@@ -83,13 +83,15 @@ def write_json_atomic(path: Path, obj, like_text: str | None = None) -> None:
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    return len(text.encode('utf-8'))
 
 
-def safe_remove(path: Path, mode: str, removed: list, errors: list) -> None:
+def safe_remove(path: Path, mode: str, removed: list, errors: list) -> int:
     try:
-        remove_path(path, mode, removed)
+        return remove_path(path, mode, removed)
     except Exception as e:  # noqa: BLE001
         errors.append(f"{path}: {e}")
+        return 0
 
 
 def path_within(path: Path, root: Path) -> bool:

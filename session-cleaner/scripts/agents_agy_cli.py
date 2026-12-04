@@ -204,18 +204,21 @@ def _delete_rows(db: Path, sid: str, result: dict) -> None:
     try:
         con.execute("BEGIN IMMEDIATE")
         parents, has_fts = _database_plan(con)
-        count = 0
+        count = freed = 0
         if has_fts:
             # external-content 的正文必须仍在，否则 SQLite 无法移除对应倒排词条。
             count += con.execute("DELETE FROM conversations_fts WHERE conversation_id=?", (sid,)).rowcount
         if parents:
             where = " OR ".join(f'"{col}"=?' for col in parents)
-            count += con.execute(f"DELETE FROM conversation_parents WHERE {where}",
-                                 [sid] * len(parents)).rowcount
-        count += con.execute("DELETE FROM conversation_summaries WHERE conversation_id=?", (sid,)).rowcount
+            n, freed = residue.delete_sqlite_rows(con, "conversation_parents", where, [sid] * len(parents))
+            count += n
+        n, size = residue.delete_sqlite_rows(con, "conversation_summaries", "conversation_id=?", (sid,))
+        count += n
+        freed += size
         con.commit()
         result["hard_deleted"] += count
         result["cleaned"] += count
+        result["freed"] += freed
     except Exception:
         con.rollback()
         raise
@@ -290,7 +293,8 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
                     raise ValueError("最近会话缓存已变化")
                 for key in keys:
                     del cache_obj[key]
-                c.write_json_atomic(cache, cache_obj, like_text=cache_original)
+                size = c.write_json_atomic(cache, cache_obj, like_text=cache_original)
+                result["freed"] += max(0, len(cache_original.encode("utf-8")) - size)
                 result["hard_deleted"] += len(keys)
                 result["cleaned"] += len(keys)
             except (OSError, ValueError) as exc:
@@ -300,6 +304,7 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
             if proto.read_bytes() != proto_original:
                 raise ValueError("会话索引已变化")
             ag._write_bytes_atomic(proto, proto_updated)
+            result["freed"] += len(proto_original) - len(proto_updated)
             result["hard_deleted"] += len(proto_removed)
             result["cleaned"] += len(proto_removed)
         except (OSError, ValueError) as exc:

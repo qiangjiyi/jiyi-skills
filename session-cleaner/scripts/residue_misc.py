@@ -480,8 +480,8 @@ def delete_cli_session(key: str, session_id: str, mode: str = "rm", home: Path |
     result["removed"].extend(deleted["removed"])
     result["hard_deleted"] = rows
     result["cleaned"] = len(deleted["removed"]) + rows
-    if mode == "trash":
-        result["trashed_bytes"] = session["size"]
+    result["freed"] = deleted["freed"]
+    result["trashed_bytes"] = deleted["trashed_bytes"]
     for _ in deleted["errors"]:
         result["failed"].append({"rid": f"{key}:session:{session_id}", "error": "会话文件删除失败"})
     return result
@@ -535,7 +535,7 @@ def _clean_sqlite(path: Path, items: list[dict], key: str, home: Path, result: d
         if not fresh["read_ok"]:
             raise ValueError("存活集合不可读")
         allowed = {r["rid"] for r in fresh["residues"]}
-        cleaned, deleted = 0, 0
+        cleaned = deleted = freed = 0
         for item in items:
             if item["rid"] not in allowed:
                 continue
@@ -548,15 +548,17 @@ def _clean_sqlite(path: Path, items: list[dict], key: str, home: Path, result: d
                     "(SELECT fts_rowid FROM conversations WHERE id=?) "
                     "AND rowid NOT IN (SELECT fts_rowid FROM conversations "
                     "WHERE id!=? AND fts_rowid IS NOT NULL)", (value, value)).rowcount
-            sql = f'DELETE FROM "{table}" WHERE "{column}"=?'
+            where = f'"{column}"=?'
             if table == "tasks":
-                sql += " AND deleted=0"
-            n = con.execute(sql, (value,)).rowcount
+                where += " AND deleted=0"
+            n, size = residue.delete_sqlite_rows(con, table, where, (value,))
+            freed += size
             deleted += n
             cleaned += int(n > 0)
         con.commit()
         result["cleaned"] += cleaned
         result["hard_deleted"] += deleted
+        result["freed"] += freed
     finally:
         con.close()
 
@@ -585,7 +587,8 @@ def _clean_json(path: Path, items: list[dict], result: dict) -> None:
         for sid in found:
             del obj[sid]
     if count:
-        c.write_json_atomic(path, obj, text)
+        size = c.write_json_atomic(path, obj, text)
+        result["freed"] += max(0, len(text.encode("utf-8")) - size)
         result["cleaned"] += len(found)
         result["hard_deleted"] += count
 
@@ -604,8 +607,11 @@ def _prune(key: str, home: Path, mode: str, result: dict) -> None:
             # 仅收本次删除变空的祖先；存活、活跃、未知和 report_only 的空目录都保留。
             if not any(path in p.parents for p in removed):
                 keep.add(str(path))
-    agent_delete.prune_empty_dirs(roots, mode, result["removed"],
-                                 keep_names={"memory"}, keep_paths=keep)
+    size = agent_delete.prune_empty_dirs(roots, mode, result["removed"],
+                                         keep_names={"memory"}, keep_paths=keep)
+    result["freed"] += size
+    if mode == "trash":
+        result["trashed_bytes"] += size
 
 
 def clean(key: str, residues: list[dict], mode: str = "rm") -> dict:
@@ -644,11 +650,13 @@ def clean(key: str, residues: list[dict], mode: str = "rm") -> dict:
             elif kind == "cloud":
                 outcome = agents_cloud.delete(key, [r["target"]["id"] for r in items], mode, home)
                 result["removed"].extend(outcome["removed"])
+                result["freed"] += outcome["freed"]
+                if mode == "trash":
+                    result["trashed_bytes"] += outcome["freed"]
                 if outcome["errors"]:
                     raise OSError("缓存清理失败")
-                result["cleaned"] += len(items)
-                if mode == "trash":
-                    result["trashed_bytes"] += sum(r["size"] for r in items)
+                if outcome["removed"]:
+                    result["cleaned"] += len(items)
         except Exception as error:
             result["failed"].extend({"rid": r["rid"], "error": error.__class__.__name__}
                                     for r in items)

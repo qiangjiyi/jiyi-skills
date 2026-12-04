@@ -78,16 +78,17 @@ def delete(key: str, ids: list, mode: str, home: Path = c.HOME, gate: bool = Tru
         agent_registry.require_closed(key)
     by_id = {t["id"]: t for t in _targets(key, home)}
     removed, errors = [], []
+    freed = 0
     for i in ids:
         t = by_id.get(i)
         if not t:
             continue
         if t["empty_only"]:
             for child in list(t["path"].iterdir()):
-                c.safe_remove(child, mode, removed, errors)
+                freed += c.safe_remove(child, mode, removed, errors)
         else:
-            c.safe_remove(t["path"], mode, removed, errors)
+            freed += c.safe_remove(t["path"], mode, removed, errors)
             parent = t["path"].parent
             if parent.is_dir() and not any(x for x in parent.iterdir() if x.name not in c.JUNK_NAMES):
-                c.safe_remove(parent, mode, removed, errors)
-    return {"removed": removed, "errors": errors}
+                freed += c.safe_remove(parent, mode, removed, errors)
+    return {"removed": removed, "errors": errors, "freed": freed}

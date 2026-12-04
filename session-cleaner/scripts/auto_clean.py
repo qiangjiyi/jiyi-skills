@@ -237,10 +237,8 @@ def trigger_context_sync(timeout_sec: int = 90) -> dict:
 
 
 def _session_touches_app(key: str, session: dict) -> bool:
-    if key == "antigravity":
+    if key in {"antigravity", "codex"}:
         return True
-    if key == "codex":
-        return session.get("project_id") == "app:hidden"
     return key == "cursor" and str(session.get("project_id", "")).startswith("ide:")
 
 

@@ -354,6 +354,19 @@ class TestCleanupReport(unittest.TestCase):
         self.delete.assert_called_once_with("antigravity_cli", "older", mode="rm")
         self.assertIn("1 个 10 分钟内活跃会话已保护", auto_clean.render_markdown(report))
 
+    def test_running_chatgpt_protects_codex_exec_session(self):
+        self.agents = {"codex"}
+        self.collect.return_value = {**residue.empty_collect(), "cli_sessions": [
+            {"id": "exec", "mtime": 100, "size": 1, "project_id": None},
+        ]}
+        self.delete.side_effect = ValueError
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["ChatGPT"]):
+            entry = auto_clean.run_clean()["agents"][0]
+        self.delete.assert_not_called()
+        self.assertEqual(entry["sessions_deleted"], 0)
+        self.assertEqual(entry["failed"], 0)
+        self.assertIn("1 个需退出 ChatGPT 后清理", entry["skipped_reasons"])
+
     def test_organize_failure_skips_only_agy(self):
         self.agents.add("antigravity_cli")
         self.fixture_items()

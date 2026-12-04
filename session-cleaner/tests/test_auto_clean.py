@@ -176,10 +176,18 @@ class TestContextSync(unittest.TestCase):
                     con.execute("UPDATE run_data SET state='done' WHERE id='9'")
 
         self.on_sleep = advance_runs
-        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_GRACE_SEC": "1"}):
+        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_GRACE_SEC": "3"}):
             report = auto_clean.trigger_context_sync()
         self.assertNotIn("organize_skip_reason", report)
         self.assertEqual(self.now, 6)
+
+    def test_old_organize_without_current_run_only_waits_for_grace(self):
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("UPDATE run_data SET state='claimed' WHERE id='9'")
+        with patch.dict(os.environ, {"CONTEXT_ORGANIZE_WAIT_SEC": "900"}):
+            report = auto_clean.trigger_context_sync()
+        self.assertIn("上一轮", report["organize_skip_reason"])
+        self.assertEqual(self.now, 15)
 
     def test_custom_grace_without_organize(self):
         with patch.dict(os.environ, {"CONTEXT_ORGANIZE_GRACE_SEC": "3"}):

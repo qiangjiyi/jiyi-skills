@@ -33,7 +33,7 @@ bash scripts/run.sh auto_clean.py
 
 脚本按顺序执行。
 
-1. **前置上下文收集（fail-closed）**：调用 `agent-autoloop run "共享上下文·收集"` 并等待完成。成功后新增会话与记忆安全落盘，水位线 `_since` 推进。脚本再等待本次收集触发的「共享上下文·整理」，默认宽限期为 15 秒，期间未出现关联任务且没有旧整理仍在执行或排队时继续。等待上限默认 900 秒，可分别用 `CONTEXT_ORGANIZE_GRACE_SEC` 和 `CONTEXT_ORGANIZE_WAIT_SEC` 配置。整理失败、超时或状态不明时跳过独立 Antigravity CLI，其余 Agent 继续清理。收集失败则**立刻中止清理**。
+1. **前置上下文收集（fail-closed）**：调用 `agent-autoloop run "共享上下文·收集"` 并等待完成。成功后新增会话与记忆安全落盘，水位线 `_since` 推进。脚本再等待本次收集触发的「共享上下文·整理」。若默认 15 秒宽限期内没有对应任务，则继续清理，旧整理仍在排队或执行时跳过独立 Antigravity CLI。等待上限默认 900 秒，可分别用 `CONTEXT_ORGANIZE_GRACE_SEC` 和 `CONTEXT_ORGANIZE_WAIT_SEC` 配置。整理失败、超时或状态不明时跳过独立 Antigravity CLI，其余 Agent 继续清理。收集失败则**立刻中止清理**。
 2. **清理 Claude 全局项目配置**：执行 `cleanup_claude_config.py`（fail-closed）。
 3. **自动清理残留**：清理全部已安装 Agent 的「界面已删后的残留」（运行中的 App 与当前宿主自动跳过，不强杀；guard 拦截的自动跳过）。
 4. **自动清理「界面删不到」的会话**：

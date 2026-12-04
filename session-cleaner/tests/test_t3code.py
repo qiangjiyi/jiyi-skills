@@ -237,7 +237,7 @@ class TestT3Code(unittest.TestCase):
                 conv = root / "providers/antigravity/hash01/antigravity-acp/conversations"
                 self.assertTrue((conv / f"{ORPHAN_AG_UUID}.db").exists())
 
-    def test_legacy_antigravity_id_survives_bad_optional_payload(self):
+    def test_bad_payload_blocks_acp_cleanup_even_with_legacy_id(self):
         for provider_id in (LIVE_AG_UUID, f"provider:antigravity:native-thread:{LIVE_AG_UUID}"):
             with self.subTest(provider_id=provider_id), tempfile.TemporaryDirectory() as td:
                 home = Path(td)
@@ -249,13 +249,13 @@ class TestT3Code(unittest.TestCase):
                                 (provider_id, LIVE_TID))
                 paths = [item["location"] for item in agents_t3code.collect(home)["residues"]]
                 self.assertFalse(any(LIVE_AG_UUID in path for path in paths))
-                self.assertTrue(any(ORPHAN_AG_UUID in path for path in paths))
+                self.assertFalse(any(ORPHAN_AG_UUID in path for path in paths))
 
     def test_v2_thread_projections_remove_only_nonlive_rows(self):
         tables = ["orchestration_v2_projection_" + suffix for suffix in (
-            "checkpoints", "checkpoint_scopes", "messages", "nodes",
+            "checkpoints", "checkpoint_scopes", "context_handoffs", "messages", "nodes", "plans",
             "provider_sessions", "provider_session_bindings", "provider_turns",
-            "run_attempts", "runs", "turn_items",
+            "run_attempts", "runs", "runtime_requests", "subagents", "turn_items",
             "thread_item_counts", "turn_item_counts",
         )] + ["orchestration_v2_turn_item_positions"]
         with tempfile.TemporaryDirectory() as td, mock.patch.object(agent_registry, "require_closed"):
@@ -282,6 +282,26 @@ class TestT3Code(unittest.TestCase):
                     self.assertEqual(con.execute(f"SELECT * FROM {table}").fetchall(), [(LIVE_TID, b"data")])
                 self.assertEqual(con.execute("SELECT * FROM orchestration_v2_projection_metadata").fetchall(),
                                  [("global",)])
+
+    def test_v2_projections_keep_references_to_live_threads(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(agent_registry, "require_closed"):
+            home = Path(td)
+            root = _seed_t3_home(home)
+            db = root / "statev2.sqlite"
+            runs = "orchestration_v2_projection_runs"
+            subagents = "orchestration_v2_projection_subagents"
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute(f"CREATE TABLE {runs} (thread_id TEXT, run_id TEXT)")
+                con.execute(f"INSERT INTO {runs} VALUES (?, 'shared'), (?, 'orphan')", (DEL_TID, DEL_TID))
+                con.execute("CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, run_id TEXT)")
+                con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, 'shared')", (LIVE_TID,))
+                con.execute(f"CREATE TABLE {subagents} (thread_id TEXT, child_thread_id TEXT)")
+                con.execute(f"INSERT INTO {subagents} VALUES (?, ?), (?, 'missing')", (DEL_TID, LIVE_TID, DEL_TID))
+            items = agents_t3code.collect(home)["residues"]
+            self.assertEqual(agents_t3code.clean(items)["failed"], [])
+            with closing(sqlite3.connect(db)) as con:
+                self.assertEqual(con.execute(f"SELECT * FROM {runs}").fetchall(), [(DEL_TID, "shared")])
+                self.assertEqual(con.execute(f"SELECT * FROM {subagents}").fetchall(), [(DEL_TID, LIVE_TID)])
 
     def test_clean_blocked_when_running_or_live_changed(self):
         with tempfile.TemporaryDirectory() as td:

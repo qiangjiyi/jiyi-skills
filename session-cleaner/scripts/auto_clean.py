@@ -138,11 +138,13 @@ def _wait_for_organize(collect_finished_at: str, timeout_sec: float, grace_sec: 
             elif state not in ("done", "nothing"):
                 return f"「{ORGANIZE_RULE}」状态不明（run={run_id}）"
         now = time.monotonic()
-        if not pending_ids and (seen_current or now >= grace):
+        if not seen_current and now >= grace:
+            return f"上一轮「{ORGANIZE_RULE}」仍在排队或执行" if pending_ids else None
+        if not pending_ids and seen_current:
             return None
         if now >= deadline:
             return f"等待中台整理超时（{timeout_sec:g}s）"
-        next_check = deadline if pending_ids else grace
+        next_check = deadline if seen_current else grace
         time.sleep(min(2, next_check - now))
 
 
@@ -282,10 +284,14 @@ def _legacy_residue_bytes(result: dict, candidates: list[dict]) -> int:
     failed = {item.get("rid") for item in result.get("failed", [])}
     eligible = {item["rid"]: item for item in candidates if item["rid"] not in failed}
     removed = set(result.get("removed", []))
-    if len(eligible) == result.get("cleaned", 0):
-        return sum(int(item.get("size") or 0) for item in eligible.values())
-    return sum(int(item.get("size") or 0) for item in eligible.values()
-               if item.get("target", {}).get("path") in removed)
+    complete = len(eligible) == result.get("cleaned", 0)
+    sizes = {}
+    for rid, item in eligible.items():
+        target = item.get("target", {})
+        path = target.get("path") if target.get("kind") == "path" else None
+        if complete or path in removed:
+            sizes[path or rid] = int(item.get("size") or 0)
+    return sum(sizes.values())
 
 
 def _prepare_claude(dry_run: bool, installed: bool) -> dict:

@@ -9,7 +9,8 @@
     command_receipts / effect_outbox 的历史记录。
 - 内置隔离 Provider：~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/
   下的 conversations/<uuid>.db(+wal/shm) 与 brain/<uuid>/，由
-  orchestration_v2_projection_provider_threads 的 native-thread:<uuid> 关联存活集合。
+  orchestration_v2_projection_provider_threads 的 nativeThreadRef.nativeId 或旧版
+  native-thread:<uuid> 关联存活集合。
 - 逐会话日志与附件：~/.t3/userdata/logs/provider/events.<norm_tid>.log、
   ~/.t3/userdata/attachments/<norm_tid>-*（thread_id 中的 ':' 会替换为 '-'）。
 - 全局轮转日志：~/.t3/userdata/logs/*.ndjson.<数字>（只清已轮转的旧文件，不动当前日志）。
@@ -45,11 +46,15 @@ DB_TABLES: tuple[tuple[str, str, str | None], ...] = (
     ("orchestration_v2_turn_item_positions", "thread_id", None),
     ("orchestration_v2_projection_checkpoints", "thread_id", None),
     ("orchestration_v2_projection_checkpoint_scopes", "thread_id", None),
+    ("orchestration_v2_projection_context_handoffs", "thread_id", None),
     ("orchestration_v2_projection_nodes", "thread_id", None),
+    ("orchestration_v2_projection_plans", "thread_id", None),
     ("orchestration_v2_projection_provider_session_bindings", "thread_id", None),
     ("orchestration_v2_projection_provider_sessions", "thread_id", None),
     ("orchestration_v2_projection_provider_turns", "thread_id", None),
     ("orchestration_v2_projection_run_attempts", "thread_id", None),
+    ("orchestration_v2_projection_runtime_requests", "thread_id", None),
+    ("orchestration_v2_projection_subagents", "thread_id", None),
     ("provider_session_runtime", "thread_id", None),
     ("orchestration_v2_projection_provider_threads", "thread_id", None),
     ("orchestration_events", "stream_id", "aggregate_kind = 'thread'"),
@@ -131,8 +136,10 @@ def _live_antigravity_ids(con: sqlite3.Connection, live_threads: dict) -> set[st
             try:
                 payload = json.loads(raw)
             except (TypeError, ValueError, RecursionError):
-                payload = None
-            ref = payload.get("nativeThreadRef") if isinstance(payload, dict) else None
+                return None
+            if not isinstance(payload, dict):
+                return None
+            ref = payload.get("nativeThreadRef")
             if isinstance(ref, dict):
                 value = ref.get("nativeId")
                 if isinstance(value, str) and c.UUID_RE.fullmatch(value):
@@ -158,7 +165,7 @@ def _read_state(root: Path) -> dict | None:
     if not _safe_path(db, root) or not db.is_file():
         return None
     try:
-        con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
         return None
     con.row_factory = sqlite3.Row
@@ -234,6 +241,7 @@ def _db_residue_rows(db: Path, live_ids: set[str]) -> list[tuple[str, str, str, 
                      "WHERE deleted_at IS NULL AND thread_id IS NOT NULL)")
             if extra_where:
                 where = f"{where} AND ({extra_where})"
+            where += _live_reference_filter(con, table, cols)
             q = f'SELECT "{id_col}", sum({sizes}) FROM "{table}" WHERE {where} GROUP BY "{id_col}"'
             for tid, sz in con.execute(q):
                 if isinstance(tid, str) and tid and tid not in live_ids:
@@ -243,6 +251,24 @@ def _db_residue_rows(db: Path, live_ids: set[str]) -> list[tuple[str, str, str, 
     finally:
         con.close()
     return found
+
+
+def _live_reference_filter(con: sqlite3.Connection, table: str, columns: list[str]) -> str:
+    if table == "orchestration_v2_projection_runs" and "run_id" in columns:
+        items = "orchestration_v2_projection_turn_items"
+        if {"run_id", "thread_id"} <= set(_table_columns(con, items)):
+            # runs 的删除触发器会按 run_id 更新 turn_items 所属线程的计数。
+            return (
+                f" AND NOT EXISTS (SELECT 1 FROM {items} i "
+                "JOIN orchestration_v2_projection_threads live ON live.thread_id = i.thread_id "
+                f'WHERE live.deleted_at IS NULL AND i.run_id = "{table}".run_id)'
+            )
+    if table == "orchestration_v2_projection_subagents" and "child_thread_id" in columns:
+        return (
+            " AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads live "
+            f'WHERE live.deleted_at IS NULL AND live.thread_id = "{table}".child_thread_id)'
+        )
+    return ""
 
 
 def _antigravity_acp_roots(root: Path) -> list[Path]:
@@ -343,6 +369,8 @@ def _scan_file_residues(root: Path, live_ids: set[str], deleted_ids: set[str],
     if _safe_path(att_dir, root) and att_dir.is_dir():
         for f in sorted(att_dir.iterdir()):
             if f.is_symlink() or not f.is_file():
+                continue
+            if any(f.name.startswith(norm + "-") for norm in live_norms):
                 continue
             matched_sid = None
             for norm, orig in deleted_norms.items():
@@ -489,6 +517,10 @@ def _clean_db(db: Path, items: list[dict], root: Path, live: set[str], result: d
             where = f'"{id_col}" = ?'
             if extra_where:
                 where = f"{where} AND ({extra_where})"
+            cols = _table_columns(con, table) if table in (
+                "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents"
+            ) else []
+            where += _live_reference_filter(con, table, cols)
             n, size = residue.delete_sqlite_rows(con, table, where, (item["session_id"],))
             counts.append(n)
             freed += size
@@ -549,7 +581,7 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
         db_groups: dict[str, list[dict]] = {}
         for r in rest:
             t = r.get("target") or {}
-            if t.get("kind") != "t3_db":
+            if t.get("kind") != "t3_db" or Path(t["path"]) != root / "statev2.sqlite":
                 raise ValueError("未知 T3 Code 残留类型")
             db_groups.setdefault(t["path"], []).append(r)
 

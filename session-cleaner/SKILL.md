@@ -1,0 +1,67 @@
+---
+name: session-cleaner
+description: >
+  AI Agent 会话安全清理助手（先同步共享上下文，再无界面一键清理）。在执行任何清理前，先通过
+  agent-autoloop 触发「共享上下文·收集」把各 Agent 新增对话和记忆安全落盘并推进增量水位线，收集成功
+  后自动清理所有已安装 Agent 的「界面已删残留」以及「界面没有删除能力」的命令行/已归档会话（agy CLI、
+  ZCode、Cursor 已归档与 CLI、Claude 命令行与已归档 btw、Codex 命令行与侧栏不可见），绝不自动删任何
+  界面可删 Agent 的存活会话，也永不删记忆文件。默认无界面直接完成并在对话里输出简洁清理报告；需要点名
+  删单条或细查时支持按需打开网页报告。
+  务必在以下场景使用：用户说"清理会话""会话清理""清理 AI 会话残留""会话删了还有残留""删得不彻底"
+  "agy 会话怎么删""会话太多""session cleaner""session cleanup""清理各个 Agent 的会话"
+  "Codex 侧栏还有旧标题""幽灵条目""打开清理页面"时。
+  注意：不是整机磁盘分析（那是 storage-analyzer）。
+---
+
+# Session Cleaner
+
+**核心原则：先收上下文，再安全清理；默认无界面直出报告，网页版按需备用。**
+
+## 默认执行流程（对话内一键「先收再清」）
+
+> 所有命令用 `bash scripts/run.sh <脚本>`，`run.sh` 会自动定位 skill 根目录。
+
+### 1. 默认模式：无界面先收再清
+
+直接运行：
+
+```bash
+bash scripts/run.sh auto_clean.py
+```
+
+脚本按顺序严格执行（全程纯 Python，约 10 秒完成，无需等后台大模型整理）：
+
+1. **前置上下文收集（fail-closed）**：调用 `agent-autoloop run "共享上下文·收集"` 并等待其完成（约 6 秒）。成功后新增会话与记忆已安全落盘到 `~/Vault/assistant/context/raw/<日期>/`、水位线 `_since` 推进到此刻，且中台会在后台异步调用 `agy` 整理入库。若收集失败则**立刻中止清理**，绝不盲删。
+2. **清理 Claude 全局项目配置**：执行 `cleanup_claude_config.py`（fail-closed）。
+3. **自动清理残留**：清理全部已安装 Agent 的「界面已删后的残留」（运行中的 App 与当前宿主自动跳过，不强杀；guard 拦截的自动跳过）。
+4. **自动清理「界面删不到」的会话**：
+   - **界面有删除能力的 Agent**（Claude Code 桌面、Codex App 侧栏、Antigravity App、WorkBuddy、T3 Code、豆包、Grok Bot）：**绝不自动删存活会话**，即使超过 3 天也不碰，只清界面删后的残留。
+   - **界面删不到的会话**（`agy` CLI、ZCode、Cursor 已归档/草稿与 CLI、Claude 命令行与已归档 btw、Codex 命令行与侧栏不可见）：自动清理，跳过 10 分钟内活跃会话与对应 App 正在运行的库会话。
+5. **输出精简 Markdown 报告**：直接把脚本输出整理后汇报给吉义（上下文同步结果 + 水位线 + 各 Agent 清理条数与释放空间 + 因运行中跳过的 App 提示）。
+
+若用户明确要求「先预览不真删」，加 `--dry-run`：
+
+```bash
+bash scripts/run.sh auto_clean.py --dry-run
+```
+
+## 备用模式：按需打开网页报告（精细排查 / 点名删单条）
+
+仅当用户明确说「打开清理页面」「我要点名删某条」「看网页报告」时才执行原网页链路：
+
+```bash
+bash scripts/run.sh scan.py --json-out /tmp/session_scan.json
+bash scripts/run.sh cleanup_claude_config.py /tmp/session_scan.json
+nohup bash scripts/run.sh server.py /tmp/session_scan.json </dev/null >/tmp/session-analyzer-server.log 2>&1 &
+disown
+```
+
+读取 `/tmp/session-analyzer-server.log` 中的 `http://127.0.0.1:<port>/` 转告用户。
+
+## 铁律
+
+- **先收后清，收集失败即停**：严禁在未同步上下文且未获明确跳过授权时执行清理。
+- **记忆文件永远保留**：各 Agent 的记忆与身份文件不在任何清理链路内。
+- **硬删不备份**：文件与数据库行直接删除，不移废纸篓、不写 `.bak`。
+- **运行门禁与宿主不自杀**：运行中的 App 自动跳过，不强杀；绝不关闭当前宿主 App。
+- **不暴露敏感内容**：不打印密钥、凭据、提示词或 `~/.claude.json` 具体键值。

@@ -362,8 +362,8 @@ def _detect_agent_activity(key: str, now: float, collected: dict, home: Path | N
         dot = base / ".cursor"
         if agents_cursor.sdk_has_active_tasks(dot, now):
             return "Cursor SDK 存在运行中任务或近期写入"
-        gs = support / "Cursor" / "User" / "globalStorage"
-        if _file_or_wal_recent(gs / "state.vscdb", cutoff) or _file_or_wal_recent(gs / "conversation-search.db", cutoff):
+        paths = agents_cursor._paths(dot, support / "Cursor" / "User")
+        if any(_file_or_wal_recent(paths[name], cutoff) for name in ("state", "search", "molten_search")):
             return "Cursor IDE 会话库近期有写入"
         for d in (dot / "chats", dot / "acp-sessions"):
             if _dir_has_recent_write(d, cutoff, max_depth=3):

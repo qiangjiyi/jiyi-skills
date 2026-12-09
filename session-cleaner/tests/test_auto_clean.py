@@ -536,6 +536,29 @@ class TestCleanupReport(unittest.TestCase):
         self.clean.assert_not_called()
         self.assertIn("检测到活跃会话/任务，已跳过（Cursor）", entry["skipped_reasons"])
 
+    def test_cursor_molten_db_or_wal_write_prevents_auto_quit(self):
+        self.agents = {"cursor"}
+        db = self.home / "Library" / "Application Support" / "Cursor" / "molten" / "molten-search-index.sqlite"
+        db.parent.mkdir(parents=True)
+        wal = db.with_name(db.name + "-wal")
+        entries = [residue.make("cursor", "dead", "satellite", "dead", 99, True,
+                                residue.path_target(self.home / "dead"))]
+        self.collect.return_value = {**residue.empty_collect(), "residues": entries}
+        for path in (db, wal):
+            path.touch()
+            os.utime(path, (100, 100))
+        self.assertIsNone(auto_clean._detect_agent_activity("cursor", 2000, self.collect.return_value, self.home))
+        for path in (db, wal):
+            with self.subTest(path=path.name), \
+                 patch.object(auto_clean.agent_registry, "running_apps", return_value=["Cursor"]), \
+                 patch.object(auto_clean, "_auto_quit_agent_apps") as auto_quit:
+                os.utime(path, (1800, 1800))
+                entry = auto_clean.run_clean()["agents"][0]
+                os.utime(path, (100, 100))
+                auto_quit.assert_not_called()
+                self.clean.assert_not_called()
+                self.assertIn("检测到活跃会话/任务，已跳过（Cursor）", entry["skipped_reasons"])
+
     def test_agy_cli_delete_allow_running_protects_recent_brain_dir(self):
         import agents_agy_cli
 

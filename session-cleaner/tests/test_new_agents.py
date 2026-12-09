@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -259,6 +260,50 @@ class CursorTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in cli["sessions"]], [SID_B])
         snip = next(s for s in ide["sessions"] if s["id"] == SID_A)["snippet"]
         self.assertEqual(snip, "你好 cursor")
+
+    def make_molten(self, user, rows):
+        db = user.parent / "molten" / "molten-search-index.sqlite"
+        db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("CREATE TABLE sessions (session_id TEXT, host TEXT, title TEXT, updated_at TEXT, workspace TEXT)")
+            con.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)", rows)
+
+    def test_molten_scan_groups_by_workspace_and_merges_with_headers(self):
+        root = self.user.parent
+        self.make_molten(self.user, [
+            (SID_A, "local", "新版标题", "1796776468819", root.as_uri()),
+            ("local-session", "local", "同一工作区", "1796776468000", str(root)),
+            ("other-session", "local", "另一个工作区", "1796776468000", "/missing/workspace"),
+            ("bc-cloud", "cloud", "云端会话", "1796776468819", str(root)),
+        ])
+        scan = agents_cursor.scan(self.dot, self.user)
+        ide = next(p for p in scan["projects"] if p["id"] == "ide:ws1")
+        self.assertEqual([s["id"] for s in ide["sessions"]], [SID_B])
+        projects = {p["real_path"]: p for p in scan["projects"] if p["id"].startswith("molten:")}
+        self.assertEqual(set(projects), {str(root), "/missing/workspace"})
+        self.assertEqual([s["id"] for s in projects[str(root)]["sessions"]], [SID_A, "local-session"])
+        newest = projects[str(root)]["sessions"][0]
+        self.assertEqual((newest["title"], newest["mtime"], newest["snippet"]),
+                         ("新版标题", 1796776468, "你好 cursor"))
+
+    def test_molten_only_cursor_is_scanned(self):
+        base = self.user.parent / "new-cursor"
+        self.make_molten(base / "User", [(SID_A, "local", "本地会话", "1796776468819", None)])
+        scan = agents_cursor.scan(base / ".cursor", base / "User")
+        self.assertTrue(scan["installed"])
+        self.assertEqual(scan["session_count"], 1)
+        self.assertIn(agents_cursor.MOLTEN_IDE_NOTE, scan["note"])
+
+    def test_legacy_delete_refuses_parent_with_molten_subagent(self):
+        self.make_molten(self.user, [(SUB, "local", "受保护会话", "1796776468819", None)])
+        db = self.user / "globalStorage" / "state.vscdb"
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("UPDATE composerHeaders SET isArchived=1 WHERE composerId=?", (SID_A,))
+        with self.assertRaisesRegex(ValueError, "引用受保护"):
+            agents_cursor.delete("ide:ws1", [SID_A], "rm", self.dot, self.user, gate=False)
+        with closing(sqlite3.connect(db)) as con:
+            self.assertEqual(con.execute("SELECT isArchived FROM composerHeaders WHERE composerId=?",
+                                         (SID_A,)).fetchone(), (1,))
 
     def test_delete_ide_cascades_subagent_and_index(self):
         con = sqlite3.connect(self.user / "globalStorage" / "state.vscdb")

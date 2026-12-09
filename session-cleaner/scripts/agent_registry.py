@@ -134,7 +134,8 @@ AGENTS: tuple[AgentSpec, ...] = (
     AgentSpec(
         key="cursor", icon_bundle_id="com.todesktop.230313mzl4w4u92", icon_app="/Applications/Cursor.app",
         name="Cursor", hard_delete=True,
-        detect=(HOME / ".cursor", APP_SUPPORT / "Cursor" / "User" / "globalStorage" / "state.vscdb"),
+        detect=(HOME / ".cursor", APP_SUPPORT / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+                APP_SUPPORT / "Cursor" / "molten" / "molten-search-index.sqlite"),
         apps=(CURSOR,),
         host_markers=("/Cursor.app/", "cursor-agent", "/.local/bin/agent"),
         host_commands=("cursor-agent",),

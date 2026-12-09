@@ -357,8 +357,64 @@ class MiscTests(unittest.TestCase):
         self.assertEqual(len(out["residues"]), len(agents_cursor.KV_PREFIXES) + 4)
         self.assertFalse(any("agentKv" in r["location"] for r in out["residues"]))
 
+    def cursor_molten(self, *rows):
+        db = self.home / "Library" / "Application Support" / "Cursor" / "molten" / "molten-search-index.sqlite"
+        with closing(database(db, """
+            CREATE TABLE sessions (
+                id INTEGER PRIMARY KEY, session_id TEXT, host TEXT, root TEXT, title TEXT,
+                updated_at TEXT, workspace TEXT, project TEXT, pr_url TEXT, side_chat INTEGER, branches TEXT
+            );
+        """)) as con, con:
+            con.executemany(
+                "INSERT INTO sessions (session_id, host, title, updated_at, workspace) VALUES (?, ?, ?, ?, ?)",
+                [(sid, host, "会话", str(OLD_MS), str(self.home)) for sid, host in rows],
+            )
+        return db
+
+    def test_cursor_molten_counts_dedupes_and_protects_local_sessions(self):
+        self.cursor()
+        with closing(sqlite3.connect(self.cdb)) as con, con:
+            con.execute("ALTER TABLE composerHeaders ADD COLUMN isArchived INTEGER")
+            con.execute("UPDATE composerHeaders SET isArchived=1 WHERE composerId=?", (LIVE,))
+        initial_residues = self.collect("cursor")["residues"]
+        db = self.cursor_molten((LIVE, "local"), (DEAD, "local"), (DEAD, "local"),
+                                (CLOUD, "cloud"), (ACTIVE, "remote"), ("../bad", "local"),
+                                ("   ", "local"), ("", "local"), (None, "local"))
+        index_bytes = db.read_bytes()
+        self.assertEqual(self.clean("cursor", initial_residues)["cleaned"], 0)
+        out = self.collect("cursor")
+        self.assertEqual(out["live_count"], 3)
+        self.assertEqual(out["live_breakdown"], [
+            {"label": "IDE", "count": 2}, {"label": "命令行", "count": 1}])
+        self.assertEqual([s["id"] for s in out["cli_sessions"]], [CLI])
+        self.assertEqual(out["residues"], [])
+        for sid in (LIVE, DEAD):
+            with self.assertRaisesRegex(ValueError, "不是可删除"):
+                misc.delete_cli_session("cursor", sid, "rm", home=self.home)
+        self.assertEqual(db.read_bytes(), index_bytes)
+
+    def test_cursor_molten_note_replaces_missing_headers_warning(self):
+        self.cursor()
+        self.cursor_molten((DEAD, "local"), (CLOUD, "cloud"))
+        with closing(sqlite3.connect(self.cdb)) as con, con:
+            con.execute("DELETE FROM composerHeaders")
+            con.execute("INSERT INTO composerHeaders VALUES ('empty-state-draft')")
+        out = self.collect("cursor")
+        self.assertEqual(out["note"], agents_cursor.MOLTEN_IDE_NOTE)
+        self.assertEqual(out["live_count"], 2)
+        self.assertEqual({r["session_id"] for r in out["residues"]}, {LIVE})
+        self.clean("cursor")
+        self.assertIn(("agentKv:blob:sha",), query(self.cdb, "SELECT key FROM cursorDiskKV"))
+        self.assertTrue((self.dot / "projects" / "enc" / "agent-transcripts" / DEAD).exists())
+        self.assertIn((DEAD,), query(self.gs / "conversation-search.db", "SELECT id FROM conversations"))
+
+        with closing(sqlite3.connect(self.cdb)) as con, con:
+            con.execute("DROP TABLE composerHeaders")
+        self.assertEqual(self.collect("cursor")["note"], agents_cursor.MOLTEN_IDE_NOTE)
+
     def test_cursor_content_without_headers_retains_unresolved_ide_data(self):
         self.cursor()
+        self.cursor_molten((CLOUD, "cloud"))
         with closing(sqlite3.connect(self.cdb)) as con, con:
             con.execute("DELETE FROM composerHeaders")
             con.execute("INSERT INTO cursorDiskKV VALUES ('composer.content.hash', 'keep')")
@@ -368,6 +424,25 @@ class MiscTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in out["cli_sessions"]], [CLI])
         self.assertTrue(out["residues"])
         self.assertTrue(all("/chats/" in item["location"] for item in out["residues"]))
+
+    def test_cursor_unreadable_molten_blocks_residue_and_session_cleanup(self):
+        self.cursor()
+        self.cursor_molten((DEAD, "local")).write_text("not sqlite")
+        out = misc.collect("cursor", self.home)
+        self.assertFalse(out["read_ok"])
+        self.assertEqual(out["residues"], [])
+        self.assertEqual(out["cli_sessions"], [])
+
+    def test_cursor_molten_reads_committed_sessions_from_wal(self):
+        db = self.cursor_molten()
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            with writer:
+                writer.execute("INSERT INTO sessions (session_id, host) VALUES (?, 'local')", (LIVE,))
+            self.assertTrue(db.with_name(db.name + "-wal").is_file())
+            out = self.collect("cursor")
+            self.assertEqual(out["live_breakdown"], [{"label": "IDE", "count": 1}])
+            self.assertEqual(out["cli_sessions"], [])
 
     def test_cursor_live_count_skips_draft_and_breaks_down(self):
         self.cursor()

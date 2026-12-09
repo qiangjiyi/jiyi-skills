@@ -10,6 +10,7 @@ IDE（~/Library/Application Support/Cursor/User/globalStorage/）：
   agentKv:blob:<sha> 是跨会话共享的内容寻址块，引用关系不透明，不碰。
 - conversation-search.db：会话搜索索引（conversations + conversation_fts + candidates）。
 - workspaceStorage/<workspaceId>/workspace.json：工作区 → 文件夹映射。
+新版 IDE 使用 Cursor/molten/molten-search-index.sqlite，只读统计其中的本地会话。
 CLI（~/.cursor/chats/<md5(cwd)>/<chatId>/{store.db,meta.json}）。
 ACP（~/.cursor/acp-sessions/<uuid>/meta.json）。
 SDK（~/.cursor/projects/<编码 cwd>/sdk-agent-store/<ws-hash>/{index.db,agents/<agent_id>/store.db*}）。
@@ -26,6 +27,7 @@ import json
 import os
 import sqlite3
 import time
+from glob import escape
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -49,6 +51,7 @@ def _paths(dot: Path, user: Path) -> dict:
     return {
         "state": gs / "state.vscdb",
         "search": gs / "conversation-search.db",
+        "molten_search": user.parent / "molten" / "molten-search-index.sqlite",
         "ws": user / "workspaceStorage",
         "chats": dot / "chats",
         "acp": dot / "acp-sessions",
@@ -184,7 +187,7 @@ def sdk_has_active_tasks(dot: Path = DOT, now: float | None = None) -> bool:
 def _transcript_dirs(projects: Path, sid: str) -> list[Path]:
     if not projects.is_dir():
         return []
-    return [d for d in projects.glob(f"*/agent-transcripts/{sid}") if d.is_dir()]
+    return [d for d in projects.glob(f"*/agent-transcripts/{escape(sid)}") if d.is_dir()]
 
 
 def _first_user_text(tdir: Path) -> str:
@@ -236,6 +239,30 @@ UNRESOLVED_IDE_NOTE = (
     "Cursor 缺少有效 composerHeaders，但检测到内容块。引用关系未确认，"
     "已保留 IDE 内容块、搜索记录与未归属的 transcript。"
 )
+MOLTEN_IDE_NOTE = "已通过 Cursor 新版 molten 索引识别本地 IDE 会话；共享内容块保守保留"
+
+
+def _read_molten_sessions(db: Path) -> dict[str, sqlite3.Row]:
+    if not db.exists():
+        return {}
+    # immutable 模式可能忽略 WAL，漏掉尚未写回主库的存活会话。
+    con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        if not c.table_exists(con, "sessions"):
+            return {}
+        rows = con.execute(
+            "SELECT session_id, title, updated_at, workspace FROM sessions "
+            "WHERE host = 'local' ORDER BY updated_at DESC"
+        )
+        sessions = {}
+        for row in rows:
+            sid = row["session_id"]
+            if _is_safe_id(sid) and sid.strip():
+                sessions.setdefault(sid, row)
+        return sessions
+    finally:
+        con.close()
 
 
 def _has_unindexed_content(con: sqlite3.Connection) -> bool:
@@ -245,7 +272,7 @@ def _has_unindexed_content(con: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def _scan_ide(p: dict) -> tuple[list, str]:
+def _scan_legacy_ide(p: dict, molten_ids: set[str]) -> tuple[list, str]:
     if not p["state"].exists():
         return [], ""
     con = c.ro_connect(p["state"])
@@ -255,13 +282,17 @@ def _scan_ide(p: dict) -> tuple[list, str]:
     by_ws: dict[str, list] = {}
     try:
         if not c.table_exists(con, "composerHeaders"):
+            if not molten_ids and _has_unindexed_content(con):
+                return [], UNRESOLVED_IDE_NOTE
             return [], "未找到 composerHeaders 表（Cursor 版本不兼容），IDE 会话未扫描"
-        sizes = _kv_sizes(con)
+        sizes = _kv_sizes(con) if c.table_exists(con, "cursorDiskKV") else {}
         for r in con.execute("SELECT composerId, workspaceId, isArchived, isSubagent, "
                              "lastUpdatedAt, createdAt, value FROM composerHeaders"):
             cid = r["composerId"]
-            if not c.UUID_RE.match(cid or "") or r["isSubagent"]:
+            if not isinstance(cid, str) or not c.UUID_RE.fullmatch(cid) or r["isSubagent"]:
                 continue  # empty-state-draft 等占位；子代理随父会话删除
+            if cid in molten_ids:
+                continue
             try:
                 v = json.loads(r["value"] or "{}")
             except json.JSONDecodeError:
@@ -274,7 +305,7 @@ def _scan_ide(p: dict) -> tuple[list, str]:
             by_ws.setdefault(r["workspaceId"] or "empty-window", []).append(
                 c.session(cid, title, ts, size, snippet, source="IDE",
                           archived=bool(r["isArchived"]), draft=bool(v.get("isDraft"))))
-        if not by_ws and _has_unindexed_content(con):
+        if not by_ws and not molten_ids and _has_unindexed_content(con):
             return [], UNRESOLVED_IDE_NOTE
     except sqlite3.Error as e:
         return [], f"读取 IDE 数据库失败：{e.__class__.__name__}"
@@ -291,6 +322,31 @@ def _scan_ide(p: dict) -> tuple[list, str]:
             label, orphan = f"工作区 {wsid}", False
         projects.append(c.project(f"ide:{wsid}", f"IDE · {label}", folder, orphan, sess))
     return projects, ""
+
+
+def _scan_ide(p: dict) -> tuple[list, str]:
+    try:
+        molten = _read_molten_sessions(p["molten_search"])
+    except sqlite3.Error:
+        legacy, note = _scan_legacy_ide(p, set())
+        return legacy, "；".join(filter(None, ("Cursor molten 索引不可读", note)))
+    legacy, note = _scan_legacy_ide(p, set(molten))
+    by_workspace: dict[str, list] = {}
+    for sid, row in molten.items():
+        cwd = _workspace_ref_to_cwd(row["workspace"])
+        tdirs = _transcript_dirs(p["projects"], sid)
+        snippet = _first_user_text(tdirs[0]) if tdirs else ""
+        title = row["title"] if isinstance(row["title"], str) else ""
+        by_workspace.setdefault(cwd, []).append(c.session(
+            sid, title or snippet, _parse_ts(row["updated_at"]),
+            sum(c.dir_size(d) for d in tdirs), snippet, source="IDE",
+        ))
+    projects = [
+        c.project(f"molten:{cwd}", f"IDE · {cwd or '(无工作区窗口)'}", cwd,
+                  bool(cwd) and not Path(cwd).exists(), sessions)
+        for cwd, sessions in by_workspace.items()
+    ]
+    return legacy + projects, MOLTEN_IDE_NOTE if molten and not legacy else note
 
 
 def _scan_cli(p: dict) -> list:
@@ -420,12 +476,13 @@ def _scan_sdk(p: dict) -> list:
 def scan(dot: Path = DOT, user: Path = USER) -> dict:
     agent = c.new_agent(KEY, dot)
     p = _paths(dot, user)
-    if not (dot.exists() or p["state"].exists()):
+    if not (dot.exists() or p["state"].exists() or p["molten_search"].exists()):
         agent["installed"] = False
         return c.finalize(agent)
+    agent["installed"] = True
     ide, warn = _scan_ide(p)
     agent["projects"] = ide + _scan_cli(p) + _scan_acp(p) + _scan_sdk(p)
-    notes = ["删除 IDE 会话前必须退出 Cursor（CLI / ACP / SDK 会话不需要）", "IDE / SDK 会话删除为数据库硬删、不可逆"]
+    notes = ["删除旧版已归档 IDE 会话前必须退出 Cursor", "旧版 IDE / SDK 会话删除为数据库硬删、不可逆"]
     if warn:
         notes.insert(0, warn)
     agent["note"] = "；".join(notes)
@@ -453,7 +510,8 @@ def _expand_subagents(con, cids: set) -> set:
     return out
 
 
-def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list, db_rows: dict, gate: bool):
+def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list,
+                db_rows: dict, gate: bool, molten_ids: set[str]):
     if gate:
         agent_registry.require_closed(KEY)
     file_bytes = db_bytes = 0
@@ -467,6 +525,8 @@ def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list, db_r
         if archived != cids:
             raise ValueError("Cursor 只允许删除已归档的 IDE 会话")
         cids = _expand_subagents(con, archived)
+        if cids & molten_ids:
+            raise ValueError("Cursor 归档会话仍引用受保护的 molten 本地会话")
         q = ",".join("?" * len(cids))
         if con.execute(
             f"SELECT 1 FROM composerHeaders WHERE coalesce(isSubagent, 0)=0 "
@@ -677,8 +737,11 @@ def delete(project_id: str, ids: list, mode: str, dot: Path = DOT, user: Path = 
     removed, errors, db_rows = [], [], {}
     file_bytes = db_bytes = 0
     if sids:
+        molten_ids = set(_read_molten_sessions(p["molten_search"]))
+        if sids & molten_ids:
+            raise ValueError("Cursor molten 本地会话受保护")
         if project_id.startswith("ide:"):
-            file_bytes, db_bytes = _delete_ide(sids, mode, p, removed, errors, db_rows, gate)
+            file_bytes, db_bytes = _delete_ide(sids, mode, p, removed, errors, db_rows, gate, molten_ids)
         elif project_id.startswith("cli:"):
             file_bytes = _delete_cli(sids, mode, p, removed, errors)
         elif project_id.startswith("acp:"):

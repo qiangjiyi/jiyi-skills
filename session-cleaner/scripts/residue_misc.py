@@ -326,23 +326,38 @@ def _collect_cursor(home: Path) -> dict:
     user = home / "Library" / "Application Support" / "Cursor" / "User"
     paths = agents_cursor._paths(dot, user)
     db = paths["state"]
-    headers = _rows(db, "composerHeaders", home, required=db.exists())
-    live = {r["composerId"] for r in headers}
+    if not all(_safe_path(p, home) for p in (db, paths["molten_search"])):
+        raise ValueError("数据库路径不安全")
+    molten = agents_cursor._read_molten_sessions(paths["molten_search"])
+    headers = []
+    has_legacy_sessions = False
     unknown_ide_refs = False
-    if db.exists() and not any(isinstance(cid, str) and c.UUID_RE.fullmatch(cid) for cid in live):
+    if db.exists():
         con = c.ro_connect(db)
         if con is None:
             raise ValueError("数据库不可读")
         try:
-            unknown_ide_refs = agents_cursor._has_unindexed_content(con)
+            has_headers = c.table_exists(con, "composerHeaders")
+            if has_headers:
+                headers = [dict(r) for r in con.execute("SELECT * FROM composerHeaders")]
+            has_legacy_sessions = any(isinstance(cid, str) and c.UUID_RE.fullmatch(cid)
+                                      for cid in (r["composerId"] for r in headers))
+            if not has_legacy_sessions and not molten:
+                unknown_ide_refs = agents_cursor._has_unindexed_content(con)
+                if not has_headers and not unknown_ide_refs:
+                    raise ValueError("存活集合结构未知")
         finally:
             con.close()
     if unknown_ide_refs:
         out["note"] = agents_cursor.UNRESOLVED_IDE_NOTE
         out["live_size"] += c.dir_size(db)
+    elif molten and not has_legacy_sessions:
+        out["note"] = agents_cursor.MOLTEN_IDE_NOTE
+    live = {r["composerId"] for r in headers} | molten.keys()
     # 计数只算真会话：空白窗口的草稿占位（composerId 如 empty-state-draft）不是会话，但仍在 live 里受保护
-    counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "已归档草稿": 0, "命令行": 0, "ACP": 0, "SDK": 0}
-    counted = set()
+    counts = {"IDE": len(molten), "子 Agent": 0, "已归档": 0, "已归档草稿": 0,
+              "命令行": 0, "ACP": 0, "SDK": 0}
+    counted = set(molten)
     folders = agents_cursor._workspace_folders(paths["ws"])
     for r in headers:
         cid = r["composerId"]

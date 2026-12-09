@@ -59,6 +59,7 @@ def satellites(root, sid):
     brain = root / "brain" / sid
     write(brain / "task.md")
     (brain / "empty-placeholder").mkdir()
+    os.utime(brain, (time.time() - 3600,) * 2)
     paths.append(brain)
     return paths
 
@@ -213,14 +214,10 @@ class AppTests(Fixture):
         self.assertEqual(before, snapshot(self.home))
 
 
-    def test_live_sessions_flag_db_only_row(self):
+    def test_app_rows_are_protected_even_without_proto_entry(self):
         state = app.collect(self.home)
-        listed = {s["id"]: s for s in state["cli_sessions"]}
-        # 库里有、侧栏索引里没有的行如实标出，界面里看不到的它也能在这里删
-        self.assertEqual(listed[A]["title"], "仅数据库 · targetneedle")
-        self.assertEqual((listed[A]["source"], listed[A]["project_id"]), ("App", "(no-workspace)"))
-        self.assertEqual((listed[B]["title"], listed[B]["source"]), ("title", "索引"))
-        self.assertEqual(state["live_count"], len(listed))
+        self.assertEqual(state["cli_sessions"], [])
+        self.assertEqual(state["live_count"], 2)
 
 
 class AppDeleteTests(Fixture):
@@ -246,66 +243,62 @@ class AppDeleteTests(Fixture):
         self.files = {sid: satellites(self.root, sid) for sid in (A, B, C)}
         write(self.storage, json.dumps({app.LAYOUT_PREFIX + A: {}, app.LAYOUT_PREFIX + C: {}, "unrelated": 1}))
 
-    def assert_live(self, expected):
+    def test_only_explicit_cli_is_listed(self):
+        self.seed()
         state = app.collect(self.home)
         self.assertTrue(state["read_ok"])
-        self.assertEqual({s["id"] for s in state["cli_sessions"]}, expected)
-        self.assertEqual(state["live_count"], len(expected))
-        return state
+        self.assertEqual(state["live_count"], 3)
+        self.assertEqual(state["live_breakdown"], [
+            {"label": "App 主会话", "count": 1},
+            {"label": "子 Agent", "count": 1},
+            {"label": "无头 CLI", "count": 1},
+        ])
+        session, = state["cli_sessions"]
+        self.assertEqual((session["id"], session["title"], session["steps"], session["source"]),
+                         (C, "空会话 · title", 0, "CLI/ACP"))
 
-    def test_live_sessions_show_steps_source_and_flags(self):
+    def test_delete_headless_cli_preserves_app_and_cleans_all_locations(self):
         self.seed()
-        listed = {s["id"]: s for s in self.assert_live({A, B, C})["cli_sessions"]}
-        self.assertEqual((listed[A]["steps"], listed[A]["source"]), (923, "App"))
-        # B 只在库里、不在索引里：标题取数据库预览
-        self.assertEqual(listed[B]["title"], "子 Agent · keepneedle")
-        self.assertEqual((listed[C]["steps"], listed[C]["source"]), (0, "CLI/ACP"))
-        self.assertEqual(listed[C]["title"], "空会话 · title")
-        self.assertEqual(listed[A]["size"], sum(c.dir_size(p) for p in self.files[A]) + len(index(A)))
-
-    def test_delete_removes_every_location_and_cascades_children(self):
-        self.seed()
-        result = app.delete_cli_session(A, "rm", home=self.home)
+        peer_db = make_db(self.root.with_name("antigravity-cli"), [(C, None)])
+        result = app.delete_cli_session(C, "rm", home=self.home)
         self.assertEqual(result["failed"], [])
-        self.assertEqual({sid for sid, _ in proto.strict_records(self.pb.read_bytes())}, {C})
-        self.assertEqual({r["conversation_id"] for r in app._summary_rows(self.root)}, {C})
-        self.assertTrue(all(not p.exists() for p in self.files[A] + self.files[B]))
-        self.assertTrue(all(p.exists() for p in self.files[C]))
-        obj = json.loads(self.storage.read_text())
-        self.assertNotIn(app.LAYOUT_PREFIX + A, obj)
-        self.assertIn(app.LAYOUT_PREFIX + C, obj)
-        self.assertEqual(obj["unrelated"], 1)
-        # 删完没有留下孤儿：子 Agent 跟着父会话一起走
-        self.assertEqual(self.assert_live({C})["residues"], [])
+        self.assertEqual({sid for sid, _ in proto.strict_records(self.pb.read_bytes())}, {A})
+        self.assertEqual({r["conversation_id"] for r in app._summary_rows(self.root)}, {A, B})
+        self.assertTrue(all(p.exists() for p in self.files[A] + self.files[B]))
+        self.assertTrue(all(not p.exists() for p in self.files[C]))
+        self.assertEqual(json.loads(self.storage.read_text()), {app.LAYOUT_PREFIX + A: {}, "unrelated": 1})
+        self.assertEqual(app._summary_rows(peer_db.parent)[0]["conversation_id"], C)
+        self.assertEqual(app.collect(self.home)["residues"], [])
         self.assert_no_backups(result)
 
-    def test_delete_child_alone_keeps_parent(self):
+    def test_reject_app_sessions_and_headless_parent_with_app_child(self):
         self.seed()
-        result = app.delete_cli_session(B, "rm", home=self.home)
-        self.assertEqual(result["failed"], [])
-        self.assertEqual({r["conversation_id"] for r in app._summary_rows(self.root)}, {A, C})
-        self.assertTrue(all(not p.exists() for p in self.files[B]))
-        self.assertTrue(all(p.exists() for p in self.files[A] + self.files[C]))
-        self.assert_live({A, C})
+        with closing(sqlite3.connect(self.root / "conversation_summaries.db")) as con, con:
+            con.execute("UPDATE conversation_summaries SET source=? WHERE conversation_id=?", (app.CLI_SOURCE, A))
+        before = snapshot(self.home)
+        for sid in (A, B):
+            with self.assertRaises(ValueError):
+                app.delete_cli_session(sid, "rm", home=self.home)
+        self.assertEqual(snapshot(self.home), before)
 
     def test_delete_requires_closed_app_known_id_and_mode(self):
         self.seed()
         before = snapshot(self.home)
         with mock.patch.object(agent_registry, "require_closed", side_effect=ValueError("running")) as guard:
             with self.assertRaises(ValueError):
-                app.delete_cli_session(A, "rm", home=self.home)
+                app.delete_cli_session(C, "rm", home=self.home)
         guard.assert_called_once_with("antigravity")
-        for sid, mode in ((D, "rm"), (A, "undo")):
+        for sid, mode in ((D, "rm"), (C, "undo")):
             with self.subTest(sid=sid, mode=mode), self.assertRaises(ValueError):
                 app.delete_cli_session(sid, mode, home=self.home)
         self.assertEqual(before, snapshot(self.home))
 
     def test_delete_refuses_recently_updated_files(self):
         self.seed()
-        write(self.root / "conversations" / f"{A}.pb", age=0)
+        write(self.root / "conversations" / f"{C}.pb", age=0)
         before = snapshot(self.home)
         with self.assertRaises(ValueError):
-            app.delete_cli_session(A, "rm", home=self.home)
+            app.delete_cli_session(C, "rm", home=self.home)
         self.assertEqual(before, snapshot(self.home))
 
 
@@ -330,7 +323,7 @@ class AppOrphanTests(Fixture):
         write(self.root / "agyhub_summaries_proto.pb", index(A, B, C, D))
         before = snapshot(self.home)
         state = app.collect(self.home)
-        self.assert_breakdown(state, [("主会话", 2), ("子 Agent", 2)])
+        self.assert_breakdown(state, [("App 主会话", 2), ("子 Agent", 2)])
         self.assertEqual(state["residues"], [])
         self.assertEqual(before, snapshot(self.home))
 
@@ -376,13 +369,13 @@ class AppOrphanTests(Fixture):
         make_db(self.root, [(A, None), (B, None)])
         write(self.root / "agyhub_summaries_proto.pb", index(B, C))
         state = app.collect(self.home)
-        self.assert_breakdown(state, [("主会话", 3)])
+        self.assert_breakdown(state, [("App 主会话", 3)])
         self.assertEqual(state["residues"], [])
 
     def test_missing_parent_metadata_does_not_invent_orphans(self):
         self.make_parents({A: "", B: None})
         state = app.collect(self.home)
-        self.assert_breakdown(state, [("主会话", 2)])
+        self.assert_breakdown(state, [("App 主会话", 2)])
         self.assertEqual(state["residues"], [])
 
     def test_parent_cycle_reaches_fixed_point_without_deletion(self):
@@ -404,7 +397,7 @@ class AppOrphanTests(Fixture):
                                        (A, A)).fetchall()
             kept_fts = con.execute("SELECT rowid, * FROM conversations_fts WHERE conversation_id!=?", (A,)).fetchall()
         state = app.collect(self.home)
-        self.assert_breakdown(state, [("主会话", 1), ("子 Agent", 1)])
+        self.assert_breakdown(state, [("App 主会话", 1), ("子 Agent", 1)])
         self.assertEqual(state["live_size"], sum(c.dir_size(path) for path in live_files))
         with mock.patch.object(app, "_write_bytes_atomic", wraps=app._write_bytes_atomic) as atomic:
             result = app.clean(list(reversed(state["residues"])))

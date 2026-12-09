@@ -19,9 +19,9 @@ import residue  # noqa: E402
 class TestAutoCleanBoundaries(unittest.TestCase):
     def test_ui_deletable_agents_excluded_from_auto_session_delete(self):
         # 界面有删除能力的 Agent 绝不能在自动删除存活会话白名单里
-        for ui_agent in ("antigravity", "workbuddy", "t3code", "doubao", "grok"):
+        for ui_agent in ("workbuddy", "t3code", "doubao", "grok"):
             self.assertNotIn(ui_agent, auto_clean.AUTO_DELETE_SESSION_AGENTS)
-        for cli_agent in ("antigravity_cli", "zcode", "cursor", "claude", "codex"):
+        for cli_agent in ("antigravity", "antigravity_cli", "zcode", "cursor", "claude", "codex"):
             self.assertIn(cli_agent, auto_clean.AUTO_DELETE_SESSION_AGENTS)
 
     def test_fail_closed_when_context_sync_fails(self):
@@ -50,14 +50,29 @@ class TestAutoCleanBoundaries(unittest.TestCase):
                     "bytes_freed": 2048,
                     "skipped_reasons": [],
                     "failed": 0,
-                }
+                    "live": {"read_ok": True, "live_count": 3, "live_size": 1024,
+                             "live_breakdown": [{"label": "桌面", "count": 3}]},
+                    "residue_details": {"数据库行": 5},
+                    "session_titles": ["无头 <测试>"],
+                },
+                {
+                    "key": "t3code", "name": "T3 Code", "residues_cleaned": 0,
+                    "sessions_deleted": 0, "bytes_freed": 0, "skipped_reasons": [], "failed": 0,
+                    "live": {"read_ok": True, "live_count": 2, "live_size": 0},
+                },
             ],
         }
         md = auto_clean.render_markdown(sample)
         self.assertIn("2026-12-04 11:16:00", md)
         self.assertIn("Claude Code", md)
         self.assertIn("2.0 KB", md)
-        self.assertIn("T3 Code", md)
+        self.assertIn("| T3 Code | 2 | 0 B | 0 | 0 |", md)
+        self.assertIn("3（桌面 3）", md)
+        self.assertIn("数据库行 5 条", md)
+        self.assertIn("会话共 3 个", md)
+        self.assertIn("Claude 全局配置 **1** 条", md)
+        self.assertIn("清理后存活会话", md)
+        self.assertIn("本机 `statev2.sqlite`", md)
 
     def test_render_markdown_includes_organize_failure_alert(self):
         sample = {
@@ -354,6 +369,33 @@ class TestCleanupReport(unittest.TestCase):
         report = auto_clean.run_clean()
         self.delete.assert_called_once_with("antigravity_cli", "older", mode="rm")
         self.assertIn("1 个 10 分钟内活跃会话已保护", auto_clean.render_markdown(report))
+
+    def test_antigravity_headless_automatic_cleanup_with_app_and_organize_gates(self):
+        self.agents = {"antigravity"}
+        self.collect.return_value = {
+            **residue.empty_collect(), "live_count": 3,
+            "cli_sessions": [{"id": "old-cli", "mtime": 100}, {"id": "active-cli", "mtime": 1999}],
+        }
+        remaining = {**residue.empty_collect(), "live_count": 2}
+        self.delete.return_value = {"cleaned": 1, "freed": 10, "failed": []}
+        with patch.object(auto_clean.agent_registry, "running_apps", return_value=["Antigravity"]), \
+             patch.object(auto_clean, "_detect_agent_activity", return_value=None), \
+             patch.object(auto_clean, "_auto_quit_agent_apps", return_value=(True, [])) as quit_app:
+            with patch.object(auto_clean, "_is_host_agent", return_value=True):
+                protected = auto_clean.run_clean()
+            self.assertIn("当前宿主", " ".join(protected["agents"][0]["skipped_reasons"]))
+            self.sync.return_value = {"ok": True, "organize_skip_reason": "整理超时"}
+            blocked = auto_clean.run_clean()
+            self.assertIn("整理超时", " ".join(blocked["agents"][0]["skipped_reasons"]))
+            quit_app.assert_not_called()
+            self.delete.assert_not_called()
+            self.sync.return_value = {"ok": True}
+            self.collect.side_effect = [self.collect.return_value, remaining]
+            report = auto_clean.run_clean()
+        quit_app.assert_called_once_with("antigravity", ["Antigravity"])
+        self.delete.assert_called_once_with("antigravity", "old-cli", mode="rm")
+        self.assertEqual(report["totals"]["sessions_deleted"], 1)
+        self.assertEqual(report["agents"][0]["live"]["live_count"], 2)
 
     def test_running_chatgpt_with_active_task_skips_and_marks_reason(self):
         self.agents = {"codex"}

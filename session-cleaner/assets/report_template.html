@@ -342,8 +342,8 @@ function liveText(a){
 // 各 Agent 网页可删会话的分组名与删除提示
 const CLI_LABELS = {
   codex: {title: "App 侧栏里看不到的会话（codex exec 命令行任务、外部客户端建的会话、侧栏不可见的 App 会话）", note: "需先退出 ChatGPT；数据库行与 rollout 等卫星文件直接删除，不可恢复，最近 10 分钟内有活动的会话会跳过。"},
-  cursor: {title: "会话（Cursor 界面里只能归档、删不掉）", note: "界面会话、已归档会话和已归档草稿要先退出 Cursor，数据库行直接硬删；命令行会话不用退出。"},
-  antigravity: {title: "存活会话（Antigravity 界面里看不到或删不掉的，可在这里删）", note: "删除前需退出 Antigravity：会话文件、侧栏索引条目与数据库行都直接删除，不可恢复；子 Agent 随父会话一起删。"},
+  cursor: {title: "已归档会话与 CLI / ACP / SDK 会话", note: "已归档会话和已归档草稿需先退出 Cursor。CLI、ACP 和 SDK 会话可独立清理。"},
+  antigravity: {title: "无头 CLI 会话", note: "删除前需退出 Antigravity：会话文件、侧栏索引条目与数据库行都直接删除，不可恢复；明确标记为 CLI 的后代可随父会话清理。"},
   zcode: {title: "存活会话（ZCode 本身不提供删除，可在这里删）", note: "不需要退出 ZCode；数据库行与卫星文件都直接删除，不可恢复，子 Agent 随父会话一起删，最近 10 分钟内有活动的会话会跳过。"},
 };
 const CLI_DEFAULT = {title: "命令行会话（自带功能无法删除）", note: ""};
@@ -424,6 +424,7 @@ function applyAgentState(key, state){
   const a = agentOf(key);
   if(!a || !state) return;
   if(state.live !== undefined) a.live = state.live;
+  if(state.residue_note !== undefined) a.residue_note = state.residue_note;
   if(state.guard !== undefined) a.guard = state.guard;
   if(state.residues !== undefined) a.residues = state.residues;
   if(state.cli_sessions !== undefined) a.cli_sessions = state.cli_sessions;
@@ -576,7 +577,7 @@ function renderSections(){
 function buildAgentSection(a, resultMsg, resultErr){
   const sk = statusKey(a);
   const compact = sk === "clean" && !(a.residues || []).length && !(a.cli_sessions || []).length
-    && !(a.guard && a.guard.ok === false) && !a.scan_error && !a.residue_error;
+    && !(a.guard && a.guard.ok === false) && !a.scan_error && !a.residue_error && !a.residue_note;
   const rc = a.residue_count || 0;
   const rs = a.residue_size || 0;
   const hasBody = !compact;
@@ -619,6 +620,10 @@ function buildAgentSection(a, resultMsg, resultErr){
       sec.appendChild(el(`<div class="note mem"><span class="txt">🛡 记忆永久保留：${esc((a.memory || []).join("、"))}</span></div>`));
     }
     return sec;
+  }
+
+  if(a.residue_note){
+    sec.appendChild(el(`<div class="note mem"><span class="txt">${esc(a.residue_note)}</span></div>`));
   }
 
   // 运行提示

@@ -328,6 +328,18 @@ def _collect_cursor(home: Path) -> dict:
     db = paths["state"]
     headers = _rows(db, "composerHeaders", home, required=db.exists())
     live = {r["composerId"] for r in headers}
+    unknown_ide_refs = False
+    if db.exists() and not any(isinstance(cid, str) and c.UUID_RE.fullmatch(cid) for cid in live):
+        con = c.ro_connect(db)
+        if con is None:
+            raise ValueError("数据库不可读")
+        try:
+            unknown_ide_refs = agents_cursor._has_unindexed_content(con)
+        finally:
+            con.close()
+    if unknown_ide_refs:
+        out["note"] = agents_cursor.UNRESOLVED_IDE_NOTE
+        out["live_size"] += c.dir_size(db)
     # 计数只算真会话：空白窗口的草稿占位（composerId 如 empty-state-draft）不是会话，但仍在 live 里受保护
     counts = {"IDE": 0, "子 Agent": 0, "已归档": 0, "已归档草稿": 0, "命令行": 0, "ACP": 0, "SDK": 0}
     counted = set()
@@ -343,8 +355,7 @@ def _collect_cursor(home: Path) -> dict:
         else:
             label = "子 Agent" if r.get("isSubagent") else "IDE"
         counts[label] += 1
-        # Cursor 界面只能归档不能删，IDE 会话（含已归档、已归档草稿）都交给页面删除；
-        # 子 Agent 随父会话一起删，未发送的新建草稿是界面上的「新对话」占位，不列
+        # 可见 IDE 主会话只进统计。仅开放已归档的主会话和草稿。
         ide = _cursor_ide_session(r, paths["projects"], folders)
         if ide is not None:
             out["cli_sessions"].append(ide)
@@ -445,7 +456,7 @@ def _collect_cursor(home: Path) -> dict:
     out["live_count"] = len(counted)
     out["live_breakdown"] = [{"label": k, "count": v} for k, v in counts.items() if v]
     protected.update(live)
-    for row in _rows(db, "cursorDiskKV", home):
+    for row in ([] if unknown_ide_refs else _rows(db, "cursorDiskKV", home)):
         parts = (row["key"] or "").split(":")
         if len(parts) < 2 or parts[0] not in agents_cursor.KV_PREFIXES:
             continue
@@ -455,7 +466,7 @@ def _collect_cursor(home: Path) -> dict:
         if c.UUID_RE.fullmatch(sid) and sid not in protected:
             _add_rows(out, "cursor", db, "cursorDiskKV", "key", row["key"], sid, [row])
     search = paths["search"]
-    for table in ("conversations", "conversation_search_candidates"):
+    for table in (() if unknown_ide_refs else ("conversations", "conversation_search_candidates")):
         groups = defaultdict(list)
         for row in _rows(search, table, home):
             sid = row["id"]
@@ -475,7 +486,7 @@ def _collect_cursor(home: Path) -> dict:
     for path in transcripts:
         if path.name in live:
             out["live_size"] += c.dir_size(path)
-        if path.name not in protected:
+        if path.name not in protected and not unknown_ide_refs:
             _add_path(out, "cursor", path.name, "satellite", path, home)
     return out
 
@@ -491,8 +502,8 @@ def _header_value(row: dict) -> dict:
 def _cursor_ide_session(row: dict, projects: Path, folders: dict | None = None) -> dict | None:
     value = _header_value(row)
     archived, draft = bool(row.get("isArchived")), bool(value.get("isDraft"))
-    if row.get("isSubagent") or (draft and not archived):
-        return None  # 子 Agent 随父会话删除；未发送的新建草稿不是会话
+    if row.get("isSubagent") or not archived:
+        return None
     cid = row["composerId"]
     tdirs = agents_cursor._transcript_dirs(projects, cid)
     name = value.get("name") if isinstance(value.get("name"), str) else ""

@@ -261,6 +261,10 @@ class CursorTests(unittest.TestCase):
         self.assertEqual(snip, "你好 cursor")
 
     def test_delete_ide_cascades_subagent_and_index(self):
+        con = sqlite3.connect(self.user / "globalStorage" / "state.vscdb")
+        with con:
+            con.execute("UPDATE composerHeaders SET isArchived=1 WHERE composerId=?", (SID_A,))
+        con.close()
         r = agents_cursor.delete("ide:ws1", [SID_A], "rm", self.dot, self.user, gate=False)
         self.assertEqual(r["errors"], [])
         con = sqlite3.connect(self.user / "globalStorage" / "state.vscdb")

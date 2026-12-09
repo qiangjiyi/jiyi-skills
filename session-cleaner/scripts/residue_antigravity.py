@@ -17,6 +17,7 @@ import agyhub_summaries
 import residue
 
 KEY = "antigravity"
+CLI_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CLI"
 LAYOUT_PREFIX = "antigravity-multi-conversation-layout-v3-"
 CONVERSATION_SUFFIXES = (".pb", ".db", ".db-wal", ".db-shm", ".pb-wal", ".pb-shm")
 
@@ -173,8 +174,10 @@ def _row_workspace(row: dict | None) -> str:
 
 
 def _live_sessions(records: list, rows: list[dict], files: dict[str, list[Path]],
-                   own: set[str]) -> list[dict]:
-    """存活会话逐条列出供网页展示与点名删除；空会话、仅数据库行、子 Agent 都在标题里标明。"""
+                   own: set[str], root: Path) -> list[dict]:
+    """提取存活会话元数据，供统计与无头会话清理使用。"""
+    from agents_agy_cli import _path_latest_mtime
+
     by_id = {row["conversation_id"]: row for row in rows}
     raws = dict(records)
     out = []
@@ -200,13 +203,14 @@ def _live_sessions(records: list, rows: list[dict], files: dict[str, list[Path]]
             "id": sid,
             "title": prefix + title,
             "cwd": ws,
-            "mtime": meta["mtime"] or _epoch((row or {}).get("last_modified_time")) or created,
+            "mtime": max(meta["mtime"] or 0, _epoch((row or {}).get("last_modified_time")),
+                         created, *(int(_path_latest_mtime(p, root)) for p in files.get(sid, []))),
             "size": (sum(c.dir_size(p) for p in files.get(sid, []))
                      + (len(raw) if raw is not None else 0)
                      + len((row or {}).get("raw_summary") or b"")),
             "project_id": ws or "(no-workspace)",
             "steps": steps,
-            "source": ("CLI/ACP" if "CLI" in str(row.get("source") or "") else "App") if row else "索引",
+            "source": ("CLI/ACP" if row.get("source") == CLI_SOURCE else "App") if row else "索引",
             "created": created,
         })
     # 最近更新的在前；没有时间信息的（空会话）垫底
@@ -251,19 +255,59 @@ def collect(home: Path = residue.HOME) -> dict:
         records, rows = _live_sources(root)
         own = {sid for sid, _ in records} | {row["conversation_id"] for row in rows}
         files = _satellites(root)
-        live = own | peer_live_ids(home, "antigravity-cli")
+        peer = peer_live_ids(home, "antigravity-cli")
+        live = own | peer
         orphans = _orphan_ids(rows, live)
         own -= orphans
         live -= orphans
+        sessions = _live_sessions(records, rows, files, own, root)
     except (OSError, ValueError, sqlite3.Error):
         return residue.empty_collect(read_ok=False)
     result["live_count"] = len(own)
-    result["live_size"] = sum(c.dir_size(path) for sid in own for path in files.get(sid, []))
-    children = {row["conversation_id"] for row in rows if row.get("parent_conversation_id")} & own
-    result["live_breakdown"] = [{"label": label, "count": count} for label, count in
-                                (("主会话", len(own - children)), ("子 Agent", len(children))) if count]
-    # 存活会话逐条交给网页展示与点名删除（界面里看不到的空会话、仅数据库行也如实列出）
-    result["cli_sessions"] = _live_sessions(records, rows, files, own)
+    result["live_size"] = sum(c.dir_size(p) for sid in own for p in files.get(sid, []))
+    parents = {row["conversation_id"]: row["parent_conversation_id"] for row in rows
+               if row["conversation_id"] in own and row.get("parent_conversation_id")}
+    headless = {row["conversation_id"] for row in rows if row.get("source") == CLI_SOURCE} & own
+    counts = (("App 主会话", len(own - headless - parents.keys())),
+              ("子 Agent", len(parents.keys() - headless)), ("无头 CLI", len(headless)))
+    result["live_breakdown"] = [{"label": label, "count": count} for label, count in counts if count]
+    # CLI 可以在独立目录和 App 目录各有副本。保留非 CLI 会话及其父会话。
+    protected = own - headless
+    pending = list(protected)
+    while pending:
+        parent = parents.get(pending.pop())
+        if parent and parent not in protected:
+            protected.add(parent)
+            pending.append(parent)
+
+    by_id = {session["id"]: session for session in sessions}
+    if headless & peer:
+        peer_root = root.with_name("antigravity-cli")
+        try:
+            peer_rows = [row for row in _summary_rows(peer_root) if row["conversation_id"] in headless]
+            peer_sessions = _live_sessions([], peer_rows, _satellites(peer_root), headless & peer, peer_root)
+        except (OSError, ValueError, sqlite3.Error):
+            return residue.empty_collect(read_ok=False)
+        for session in peer_sessions:
+            own_session = by_id[session["id"]]
+            own_session["mtime"] = max(own_session["mtime"], session["mtime"])
+    eligible = headless - protected
+    # 后代随可删除的父会话一起处理。任意后代近期写入都会推迟整棵树。
+    for sid in eligible:
+        parent = parents.get(sid)
+        seen = {sid}
+        while parent in eligible and parent not in seen:
+            seen.add(parent)
+            parent = parents.get(parent)
+        if parent in seen or len(seen) == 1:
+            continue
+        root_sid = next(ancestor for ancestor in seen if parents.get(ancestor) not in eligible)
+        root_session = by_id[root_sid]
+        root_session["mtime"] = max(root_session["mtime"], by_id[sid]["mtime"])
+        root_session["size"] += by_id[sid]["size"]
+        root_session["session_count"] = root_session.get("session_count", 1) + 1
+    result["cli_sessions"] = [session for session in sessions if session["id"] in eligible
+                              and parents.get(session["id"]) not in eligible]
     sizes = {}
     for sid, raw in records:
         sizes[sid] = sizes.get(sid, 0) + len(raw)
@@ -319,26 +363,20 @@ def collect(home: Path = residue.HOME) -> dict:
     return result
 
 
-def _recheck_orphans(items: list[dict], result: dict) -> list[dict]:
-    grouped: dict[Path, set[str]] = {}
-    for item in items:
-        if not item.get("report_only") and item["target"].get("kind") in ("orphan_index", "orphan_summary"):
-            grouped.setdefault(Path(item["target"]["root"]), set()).add(item["session_id"])
-    # 同批次只复核一次，避免先删库行后丢失 proto 条目的父会话证据。
-    states = {root: collect(root.parent.parent) for root in grouped}
-    current = {root: {item["rid"] for item in state["residues"]} for root, state in states.items()}
+def _recheck_residues(items: list[dict], result: dict) -> list[dict]:
+    roots = {Path(item["target"]["root"]) for item in items if not item.get("report_only")}
+    states = {root: collect(root.parent.parent) for root in roots}
+    current = {root: {item["rid"] for item in state["residues"] if not item.get("report_only")}
+               for root, state in states.items()}
     kept = []
     for item in items:
         if item.get("report_only"):
             continue
         root = Path(item["target"]["root"])
-        if item["session_id"] in grouped.get(root, set()):
-            if not states[root]["read_ok"]:
-                result["failed"].append({"rid": item["rid"], "error": "无法复核孤儿会话"})
-                continue
-            if item["rid"] not in current[root]:
-                continue
-        kept.append(item)
+        if not states[root]["read_ok"]:
+            result["failed"].append({"rid": item["rid"], "error": "无法复核存活会话"})
+        elif item["rid"] in current[root]:
+            kept.append(item)
     return kept
 
 
@@ -379,7 +417,7 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")
     result = residue.make_result()
-    residues = _recheck_orphans(residues, result)
+    residues = _recheck_residues(residues, result)
     rest = residue.clean_path_residues(residues, mode, result)
     _clean_orphans(rest, result)
     grouped: dict[Path, list[dict]] = {}
@@ -409,44 +447,45 @@ def clean(residues: list[dict], mode: str = "rm") -> dict:
     return result
 
 
-def _require_inactive(root: Path, sids: set) -> None:
-    """会话文件 10 分钟内有更新就不删。App 虽已退出，仍按文件时间保守保护。"""
-    cutoff = time.time() - c.LIVE_WINDOW_MS / 1000
-    for sid in sorted(sids):
-        paths = [root / "conversations" / f"{sid}{suffix}" for suffix in CONVERSATION_SUFFIXES]
-        paths.append(root / "presence" / f"{sid}.lock")
-        for path in paths:
-            if not _plain_path(path, root):
-                raise ValueError("会话路径不可安全访问")
-            try:
-                if path.stat().st_mtime >= cutoff:
-                    raise ValueError("会话在 10 分钟内有更新，请稍后重试")
-            except FileNotFoundError:
-                pass
-
-
 def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None = None) -> dict:
-    """网页点名删除一个存活会话，子 Agent 随父会话一起删。
-
-    App 运行时 hub 会把内存里的索引写回，所以必须先退出。顺序与 CLI 的单会话删除一致：
-    会话文件 → 数据库行 → 侧栏索引条目 → 布局键，前一步失败就不动后面的。"""
+    """删除无头 CLI 会话及同样明确标记为 CLI 的后代，先复核索引和活跃时间。"""
     agent_registry.require_closed(KEY)
     if mode not in ("trash", "rm"):
         raise ValueError("未知清理模式")
     base = Path(home) if home is not None else residue.HOME
     root = base / ".gemini" / "antigravity"
     state = collect(base)
-    if not state["read_ok"] or session_id not in {s["id"] for s in state["cli_sessions"]}:
+    session = next((s for s in state["cli_sessions"] if s["id"] == session_id), None)
+    if not state["read_ok"] or session is None:
         raise ValueError("会话不在当前可删除集合中")
-    targets, todo = {session_id}, [session_id]
+    if time.time() - session["mtime"] <= c.LIVE_WINDOW_MS / 1000:
+        raise ValueError("会话在 10 分钟内有更新，请稍后重试")
+    targets, todo, order = {session_id}, [session_id], []
     rows = _summary_rows(root)
+    cli_ids = {row["conversation_id"] for row in rows if row.get("source") == CLI_SOURCE}
+    if session_id not in cli_ids:
+        raise ValueError("会话来源已变化，请重新扫描")
     while todo:
         parent = todo.pop()
+        order.append(parent)
         children = {row["conversation_id"] for row in rows
                     if row.get("parent_conversation_id") == parent} - targets
+        if not children <= cli_ids:
+            raise ValueError("发现受保护的子会话，请重新扫描")
         targets |= children
         todo.extend(sorted(children))
-    _require_inactive(root, targets)
+    from agents_agy_cli import _database_plan, _delete_rows, _require_inactive
+
+    for sid in targets:
+        _require_inactive(root, sid)
+    db = root / "conversation_summaries.db"
+    con = c.ro_connect(db)
+    if con is None:
+        raise ValueError("无法读取会话索引")
+    try:
+        _database_plan(con)
+    finally:
+        con.close()
 
     result = residue.make_result()
     files = _satellites(root)
@@ -455,16 +494,6 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
     residue.clean_path_residues(items, mode, result)
     if len(result["failed"]) > failures:
         return result  # 文件未删完时保留存活索引，允许修复后重试
-
-    from agents_agy_cli import _delete_rows
-
-    db = root / "conversation_summaries.db"
-    try:
-        for sid in sorted(targets):
-            _delete_rows(db, sid, result)
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        result["failed"].append({"rid": str(db), "error": type(exc).__name__})
-        return result
 
     pb = root / "agyhub_summaries_proto.pb"
     try:
@@ -482,6 +511,13 @@ def delete_cli_session(session_id: str, mode: str = "rm", *, home: Path | None =
                 result["cleaned"] += len(removed)
     except (OSError, ValueError, IndexError) as exc:
         result["failed"].append({"rid": str(pb), "error": type(exc).__name__})
+        return result
+
+    try:
+        for sid in reversed(order):
+            _delete_rows(db, sid, result, expected_source=CLI_SOURCE)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result["failed"].append({"rid": str(db), "error": type(exc).__name__})
         return result
 
     storage = base / "Library/Application Support/Antigravity/app_storage.json"

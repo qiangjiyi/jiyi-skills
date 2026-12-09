@@ -1006,6 +1006,7 @@ def _attach_residues(key: str, a: dict) -> None:
             a["residue_error"] = e.__class__.__name__
     a["live"] = {"count": c["live_count"], "size": c["live_size"],
                  "breakdown": c.get("live_breakdown", [])}
+    a["residue_note"] = c.get("note", "")
     a["residues"] = c["residues"]
     a["cli_sessions"] = c["cli_sessions"]
     a["guard"] = guard.check(key, c["live_count"], c["read_ok"]) if a.get("installed") else \

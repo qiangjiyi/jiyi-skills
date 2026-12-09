@@ -127,6 +127,67 @@ def _seed_t3_home(home: Path) -> Path:
 
 
 class TestT3Code(unittest.TestCase):
+    def test_recursive_orphans_remove_projection_and_satellites(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            root = _seed_t3_home(home)
+            db = root / "statev2.sqlite"
+            live, nested_live, missing, orphan, nested_orphan = (
+                f"thread:subagent:{name}" for name in ("live", "nested-live", "missing", "dead", "nested-dead"))
+            ids = {live, nested_live, missing, orphan, nested_orphan}
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT)")
+                con.executemany("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?)",
+                                [(LIVE_TID, live), (live, nested_live), (DEL_TID, orphan), (orphan, nested_orphan)])
+                con.executemany("INSERT INTO orchestration_v2_projection_threads (thread_id, title) VALUES (?, ?)",
+                                [(tid, tid) for tid in ids])
+                con.executemany("INSERT INTO provider_session_runtime VALUES (?, 'antigravity', 'stopped')",
+                                [(tid,) for tid in ids])
+                con.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, 'antigravity', 'idle')",
+                            (f"native-thread:{ORPHAN_AG_UUID}", nested_orphan))
+            files = {}
+            for tid in ids:
+                norm = tid.replace(":", "-")
+                files[tid] = [root / "logs" / "provider" / f"events.{norm}.log",
+                              root / "attachments" / f"{norm}-file.txt"]
+                for path in files[tid]:
+                    path.write_bytes(b"fixture")
+
+            state = agents_t3code.collect(home)
+            self.assertEqual(state["cli_sessions"], [])
+            self.assertIn({"label": "存活子代理", "count": 2}, state["live_breakdown"])
+            self.assertEqual(set(agents_t3code._read_state(root)["orphans"]), {missing, orphan, nested_orphan})
+            with mock.patch.object(agent_registry, "require_closed"):
+                result = agents_t3code.clean(state["residues"])
+            self.assertEqual(result["failed"], [])
+            with closing(sqlite3.connect(db)) as con:
+                for table in ("orchestration_v2_projection_threads", "provider_session_runtime"):
+                    have = {tid for tid, in con.execute(f"SELECT thread_id FROM {table}")}
+                    self.assertEqual(have & ids, {live, nested_live})
+                self.assertEqual(con.execute(
+                    "SELECT * FROM orchestration_v2_projection_subagents").fetchall(),
+                    [(LIVE_TID, live), (live, nested_live)])
+            self.assertTrue(all(path.exists() for tid in (live, nested_live) for path in files[tid]))
+            self.assertTrue(all(not path.exists() for tid in (missing, orphan, nested_orphan) for path in files[tid]))
+            acp = root / "providers" / "antigravity" / "hash01" / "antigravity-acp"
+            self.assertFalse((acp / "conversations" / f"{ORPHAN_AG_UUID}.db").exists())
+            self.assertTrue((acp / "conversations" / f"{LIVE_AG_UUID}.db").exists())
+
+    def test_reattached_subagent_blocks_stale_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            root = _seed_t3_home(home)
+            tid = "thread:subagent:reattached"
+            with closing(sqlite3.connect(root / "statev2.sqlite")) as con, con:
+                con.execute("CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT)")
+                con.execute("INSERT INTO orchestration_v2_projection_threads (thread_id) VALUES (?)", (tid,))
+            state = agents_t3code.collect(home)
+            self.assertTrue(any(item["session_id"] == tid for item in state["residues"]))
+            with closing(sqlite3.connect(root / "statev2.sqlite")) as con, con:
+                con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?)", (LIVE_TID, tid))
+            with mock.patch.object(agent_registry, "require_closed"), self.assertRaises(ValueError):
+                agents_t3code.clean(state["residues"])
+
     def test_scan_and_collect(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

@@ -228,10 +228,14 @@ def _database_plan(con) -> tuple[list[str], bool]:
     return parents, True
 
 
-def _delete_rows(db: Path, sid: str, result: dict) -> None:
+def _delete_rows(db: Path, sid: str, result: dict, *, expected_source: str | None = None) -> None:
     con = sqlite3.connect(f"file:{db}?mode=rw", uri=True)
     try:
         con.execute("BEGIN IMMEDIATE")
+        if expected_source is not None and con.execute(
+            "SELECT source FROM conversation_summaries WHERE conversation_id=?", (sid,)
+        ).fetchone() != (expected_source,):
+            raise ValueError("会话来源已变化，请重新扫描")
         parents, has_fts = _database_plan(con)
         count = freed = 0
         if has_fts:

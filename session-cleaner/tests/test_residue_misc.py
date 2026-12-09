@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -356,6 +357,18 @@ class MiscTests(unittest.TestCase):
         self.assertEqual(len(out["residues"]), len(agents_cursor.KV_PREFIXES) + 4)
         self.assertFalse(any("agentKv" in r["location"] for r in out["residues"]))
 
+    def test_cursor_content_without_headers_retains_unresolved_ide_data(self):
+        self.cursor()
+        with closing(sqlite3.connect(self.cdb)) as con, con:
+            con.execute("DELETE FROM composerHeaders")
+            con.execute("INSERT INTO cursorDiskKV VALUES ('composer.content.hash', 'keep')")
+        out = self.collect("cursor")
+        self.assertTrue(out["read_ok"])
+        self.assertIn("引用关系未确认", out["note"])
+        self.assertEqual([s["id"] for s in out["cli_sessions"]], [CLI])
+        self.assertTrue(out["residues"])
+        self.assertTrue(all("/chats/" in item["location"] for item in out["residues"]))
+
     def test_cursor_live_count_skips_draft_and_breaks_down(self):
         self.cursor()
         archived = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -396,7 +409,7 @@ class MiscTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             misc.delete_cli_session("zcode", CLI, "rm", home=self.home)
 
-    def test_cursor_ide_sessions_listed_and_deleted_when_closed(self):
+    def test_cursor_only_archived_ide_sessions_can_be_deleted(self):
         self.cursor()
         archived, sub, draft = (
             "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -415,10 +428,9 @@ class MiscTests(unittest.TestCase):
         con.commit()
         con.close()
         listed = {s["id"]: s for s in self.collect("cursor")["cli_sessions"]}
-        self.assertEqual(set(listed), {LIVE, archived, CLI})
+        self.assertEqual(set(listed), {archived, CLI})
         self.assertEqual(listed[archived]["title"], "已归档 · 归档的")
-        self.assertEqual(listed[LIVE]["title"], "界面 · 活着的")
-        self.assertEqual(listed[LIVE]["project_id"], "ide:ws")
+        self.assertEqual(listed[archived]["project_id"], "ide:ws")
 
         with mock.patch.object(agent_registry, "running_apps", return_value=["Cursor"]):
             with self.assertRaises(ValueError):
@@ -426,15 +438,17 @@ class MiscTests(unittest.TestCase):
         self.assertIn(archived, {r[0] for r in query(self.cdb, "SELECT composerId FROM composerHeaders")})
 
         with mock.patch.object(agent_registry, "running_apps", return_value=[]):
-            result = misc.delete_cli_session("cursor", LIVE, "rm", home=self.home)
+            with self.assertRaises(ValueError):
+                misc.delete_cli_session("cursor", LIVE, "rm", home=self.home)
+            result = misc.delete_cli_session("cursor", archived, "rm", home=self.home)
         self.assertEqual(result["failed"], [])
         self.assertGreater(result["hard_deleted"], 0)
         ids = {r[0] for r in query(self.cdb, "SELECT composerId FROM composerHeaders")}
-        self.assertNotIn(LIVE, ids)
-        self.assertIn(archived, ids)
+        self.assertIn(LIVE, ids)
+        self.assertNotIn(archived, ids)
         keys = {r[0] for r in query(self.cdb, "SELECT key FROM cursorDiskKV")}
-        self.assertFalse(any(LIVE in k for k in keys))
-        self.assertFalse((self.dot / "projects" / "enc" / "agent-transcripts" / LIVE).exists())
+        self.assertTrue(any(LIVE in k for k in keys))
+        self.assertTrue((self.dot / "projects" / "enc" / "agent-transcripts" / LIVE).exists())
 
     def test_cursor_archived_drafts_listed_and_deletable(self):
         # Cursor 界面的已归档列表不显示草稿，这些行只能在这里看到和删掉；未归档的新建草稿仍是界面占位，不列

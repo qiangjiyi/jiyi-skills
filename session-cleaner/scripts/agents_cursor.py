@@ -232,6 +232,19 @@ def _kv_sizes(con) -> dict[str, int]:
     return sizes
 
 
+UNRESOLVED_IDE_NOTE = (
+    "Cursor 缺少有效 composerHeaders，但检测到内容块。引用关系未确认，"
+    "已保留 IDE 内容块、搜索记录与未归属的 transcript。"
+)
+
+
+def _has_unindexed_content(con: sqlite3.Connection) -> bool:
+    return c.table_exists(con, "cursorDiskKV") and con.execute(
+        "SELECT 1 FROM cursorDiskKV WHERE key GLOB 'agentKv:blob:*' "
+        "OR key GLOB 'composer.content.*' LIMIT 1"
+    ).fetchone() is not None
+
+
 def _scan_ide(p: dict) -> tuple[list, str]:
     if not p["state"].exists():
         return [], ""
@@ -261,6 +274,8 @@ def _scan_ide(p: dict) -> tuple[list, str]:
             by_ws.setdefault(r["workspaceId"] or "empty-window", []).append(
                 c.session(cid, title, ts, size, snippet, source="IDE",
                           archived=bool(r["isArchived"]), draft=bool(v.get("isDraft"))))
+        if not by_ws and _has_unindexed_content(con):
+            return [], UNRESOLVED_IDE_NOTE
     except sqlite3.Error as e:
         return [], f"读取 IDE 数据库失败：{e.__class__.__name__}"
     finally:
@@ -445,7 +460,19 @@ def _delete_ide(cids: set, mode: str, p: dict, removed: list, errors: list, db_r
     con = sqlite3.connect(p["state"], timeout=3)
     try:
         con.execute("BEGIN IMMEDIATE")
-        cids = _expand_subagents(con, cids)
+        q = ",".join("?" * len(cids))
+        archived = {r[0] for r in con.execute(
+            f"SELECT composerId FROM composerHeaders WHERE isArchived=1 "
+            f"AND coalesce(isSubagent, 0)=0 AND composerId IN ({q})", list(cids))}
+        if archived != cids:
+            raise ValueError("Cursor 只允许删除已归档的 IDE 会话")
+        cids = _expand_subagents(con, archived)
+        q = ",".join("?" * len(cids))
+        if con.execute(
+            f"SELECT 1 FROM composerHeaders WHERE coalesce(isSubagent, 0)=0 "
+            f"AND coalesce(isArchived, 0)=0 AND composerId IN ({q}) LIMIT 1", list(cids)
+        ).fetchone():
+            raise ValueError("Cursor 归档会话仍引用受保护的 IDE 会话")
         kv = 0
         for cid in cids:
             for pre in KV_PREFIXES:

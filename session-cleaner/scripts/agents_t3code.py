@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from datetime import datetime
@@ -60,7 +61,8 @@ DB_TABLES: tuple[tuple[str, str, str | None], ...] = (
     ("orchestration_events", "stream_id", "aggregate_kind = 'thread'"),
     ("orchestration_command_receipts", "aggregate_id", "aggregate_kind = 'thread'"),
     ("orchestration_v2_effect_outbox", "thread_id", None),
-    ("orchestration_v2_projection_threads", "thread_id", "deleted_at IS NOT NULL"),
+    ("orchestration_v2_projection_threads", "thread_id",
+     "deleted_at IS NOT NULL OR is_orphan_subagent(thread_id)"),
 )
 
 _NATIVE_AG_RE = re.compile(
@@ -156,6 +158,26 @@ def _live_antigravity_ids(con: sqlite3.Connection, live_threads: dict) -> set[st
     return ids
 
 
+def _orphan_subagents(con: sqlite3.Connection, live_threads: dict[str, dict]) -> set[str]:
+    table = "orchestration_v2_projection_subagents"
+    children = {tid for tid in live_threads if tid.startswith("thread:subagent:")}
+    if not children:
+        return set()
+    if not {"thread_id", "child_thread_id"} <= set(_table_columns(con, table)):
+        # 未知旧版结构不足以确认孤儿。
+        return set()
+    by_parent: dict[str, set[str]] = {}
+    for parent, child in con.execute(f"SELECT thread_id, child_thread_id FROM {table}"):
+        if child in children:
+            by_parent.setdefault(parent, set()).add(child)
+    pending = list(live_threads.keys() - children)
+    while pending:
+        descendants = by_parent.get(pending.pop(), set()) & children
+        children.difference_update(descendants)
+        pending.extend(descendants)
+    return children
+
+
 def _read_state(root: Path) -> dict | None:
     """只读 statev2.sqlite，返回存活/已删会话与内置 Antigravity 存活 UUID 集合。
 
@@ -196,6 +218,8 @@ def _read_state(root: Path) -> dict | None:
             else:
                 live_threads[tid] = r
 
+        orphans = {tid: live_threads.pop(tid) for tid in _orphan_subagents(con, live_threads)}
+
         projects: dict[str, dict] = {}
         if c.table_exists(con, "projection_projects"):
             pcols = set(_table_columns(con, "projection_projects"))
@@ -210,6 +234,7 @@ def _read_state(root: Path) -> dict | None:
             "db": db,
             "live_threads": live_threads,
             "deleted_threads": deleted_threads,
+            "orphans": orphans,
             "projects": projects,
             "live_ag_ids": _live_antigravity_ids(con, live_threads),
         }
@@ -219,13 +244,14 @@ def _read_state(root: Path) -> dict | None:
         con.close()
 
 
-def _db_residue_rows(db: Path, live_ids: set[str]) -> list[tuple[str, str, str, int]]:
+def _db_residue_rows(db: Path, live_ids: set[str], orphans: dict) -> list[tuple[str, str, str, int]]:
     """返回 [(table, id_col, session_id, est_bytes), ...]。"""
     con = c.ro_connect(db)
     if con is None:
         return []
     found: list[tuple[str, str, str, int]] = []
     try:
+        con.create_function("is_orphan_subagent", 1, orphans.__contains__)
         for table, id_col, extra_where in DB_TABLES:
             if not c.table_exists(con, table):
                 continue
@@ -238,7 +264,7 @@ def _db_residue_rows(db: Path, live_ids: set[str]) -> list[tuple[str, str, str, 
                 continue
             sizes = residue.sqlite_row_size(cols)
             where = (f'"{id_col}" NOT IN (SELECT thread_id FROM orchestration_v2_projection_threads '
-                     "WHERE deleted_at IS NULL AND thread_id IS NOT NULL)")
+                     "WHERE deleted_at IS NULL AND thread_id IS NOT NULL AND NOT is_orphan_subagent(thread_id))")
             if extra_where:
                 where = f"{where} AND ({extra_where})"
             where += _live_reference_filter(con, table, cols)
@@ -261,12 +287,12 @@ def _live_reference_filter(con: sqlite3.Connection, table: str, columns: list[st
             return (
                 f" AND NOT EXISTS (SELECT 1 FROM {items} i "
                 "JOIN orchestration_v2_projection_threads live ON live.thread_id = i.thread_id "
-                f'WHERE live.deleted_at IS NULL AND i.run_id = "{table}".run_id)'
+                f'WHERE live.deleted_at IS NULL AND NOT is_orphan_subagent(live.thread_id) AND i.run_id = "{table}".run_id)'
             )
     if table == "orchestration_v2_projection_subagents" and "child_thread_id" in columns:
         return (
             " AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads live "
-            f'WHERE live.deleted_at IS NULL AND live.thread_id = "{table}".child_thread_id)'
+            f'WHERE live.deleted_at IS NULL AND NOT is_orphan_subagent(live.thread_id) AND live.thread_id = "{table}".child_thread_id)'
         )
     return ""
 
@@ -439,10 +465,12 @@ def _live_size(root: Path, live_ids: set[str], live_ag_ids: set[str] | None) -> 
 
 
 def _live_breakdown(live_threads: dict[str, dict]) -> list[dict]:
-    counts = dict.fromkeys(("原生会话", "导入会话", "已归档"), 0)
+    counts = dict.fromkeys(("原生会话", "存活子代理", "导入会话", "已归档"), 0)
     for tid, row in live_threads.items():
         if row.get("archived_at"):
             counts["已归档"] += 1
+        elif tid.startswith("thread:subagent:"):
+            counts["存活子代理"] += 1
         elif tid.startswith("import:"):
             counts["导入会话"] += 1
         else:
@@ -451,7 +479,7 @@ def _live_breakdown(live_threads: dict[str, dict]) -> list[dict]:
 
 
 def collect(home: Path = c.HOME) -> dict:
-    """v2 残留 collector：只读扫描 T3 Code 数据库墓碑、内置 Antigravity 孤儿、日志与附件。"""
+    """v2 残留 collector：只读扫描本机 T3 Code 数据库墓碑、孤儿子代理、卫星文件、日志与附件。"""
     root = home / ".t3" / "userdata"
     if not root.exists():
         return residue.empty_collect()
@@ -461,13 +489,14 @@ def collect(home: Path = c.HOME) -> dict:
 
     live_threads = state["live_threads"]
     live_ids = set(live_threads)
-    deleted_ids = state["deleted_threads"]
+    orphans = state["orphans"]
+    deleted_ids = state["deleted_threads"] | orphans.keys()
     live_ag_ids = state["live_ag_ids"]
     _snapshots[str(home)] = set(live_ids)
 
     items: list[dict] = []
     db = state["db"]
-    for table, id_col, tid, sz in _db_residue_rows(db, live_ids):
+    for table, id_col, tid, sz in _db_residue_rows(db, live_ids, orphans):
         items.append(residue.make(
             KEY, tid, "db_row", f"statev2.sqlite › {table}", sz, False,
             {"kind": "t3_db", "path": str(db), "table": table, "id_col": id_col, "home": str(home)},
@@ -475,6 +504,9 @@ def collect(home: Path = c.HOME) -> dict:
     if live_ag_ids is not None:
         items.extend(_scan_ag_acp_residues(root, live_ag_ids, home))
     items.extend(_scan_file_residues(root, live_ids, deleted_ids, home))
+    for item in items:
+        if item["session_id"] in orphans:
+            item["title"] = orphans[item["session_id"]].get("title")
 
     return {
         "read_ok": True,
@@ -500,7 +532,8 @@ def _clean_db(db: Path, items: list[dict], root: Path, live: set[str], result: d
     con = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
         con.execute("BEGIN IMMEDIATE")
-        _check_live_unchanged(root, live)
+        state = _check_live_unchanged(root, live)
+        con.create_function("is_orphan_subagent", 1, state["orphans"].__contains__)
         counts = []
         freed = 0
         order = {table: n for n, table in enumerate(allowed)}

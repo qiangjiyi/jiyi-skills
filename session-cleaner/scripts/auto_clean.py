@@ -3,14 +3,14 @@
 
 执行顺序（fail-closed）：
 1. 通过 agent-autoloop 同步触发「共享上下文·收集」并等待完成，随后同步等待关联的
-   「共享上下文·整理」完成（_wait_for_organize）；收集失败则立刻中止，整理失败或超时则保守跳过 agy 清理。
+   「共享上下文·整理」完成（_wait_for_organize）；收集失败则立刻中止，整理失败或超时则保守跳过两处 Antigravity 清理。
 2. 扫描各 Agent 并执行 Claude 全局项目配置安全清理（cleanup_claude_config.py）。
 3. 清理全部已安装 Agent 的「界面已删后的残留」：当前宿主绝不退出；非宿主桌面 App 探测无活跃会话/任务时
    自动优雅退出后再清理（--dry-run 仅标注不退出），有活跃任务或退出失败则保守跳过。
-4. 仅清理「界面没有删除能力」的会话（agy CLI / ZCode / Cursor 已归档与 CLI/ACP/SDK / Claude 命令行与已归档 btw /
+4. 仅清理「界面没有删除能力」的会话（Antigravity 无头 CLI / agy CLI / ZCode / Cursor 已归档与 CLI/ACP/SDK / Claude 命令行与已归档 btw /
    Codex 命令行与侧栏不可见），严格跳过 10 分钟内活跃会话与运行中任务；agy 进程运行中且前置整理正常时，
    放行清理超过 10 分钟未更新的旧无界面会话；绝不自动删除任何界面可删 Agent 的存活会话。
-5. 输出简洁的 Markdown 或 JSON 清理报告。
+5. 输出全景 Markdown 或 JSON 清理报告。
 """
 import argparse
 import json
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -60,9 +61,8 @@ ORGANIZE_RULE = os.environ.get("CONTEXT_ORGANIZE_RULE", "共享上下文·整理
 CLI_ACTIVE_SECONDS = 600
 
 # 仅允许对「界面没有删除能力」的会话执行自动清理；
-# 界面有删除能力的 Agent（Antigravity App、WorkBuddy、T3 Code、豆包、Grok、Claude 桌面、Codex 侧栏）
-# 绝不自动删存活会话，只清界面删除后的残留。
-AUTO_DELETE_SESSION_AGENTS = {"antigravity_cli", "zcode", "cursor", "claude", "codex"}
+# 各 collector 只将无法通过界面删除的会话放入 cli_sessions。
+AUTO_DELETE_SESSION_AGENTS = {"antigravity", "antigravity_cli", "zcode", "cursor", "claude", "codex"}
 
 
 def fmt_bytes(n: int) -> str:
@@ -524,12 +524,35 @@ def _has_deletable_app_sessions(key: str, sessions: list[dict], collected: dict,
     return False
 
 
+def _live_summary(collected: dict) -> dict:
+    return {field: collected.get(field) for field in
+            ("read_ok", "live_count", "live_size", "live_breakdown")}
+
+
+def _record_residue_details(entry: dict, items: list[dict]) -> None:
+    entry["residue_details"] = dict(Counter(residue.CATEGORIES[r["category"]] for r in items))
+
+
+def _record_session_detail(entry: dict, session: dict) -> None:
+    titles = entry["session_titles"]
+    if len(titles) < 5:
+        title = " ".join(str(session.get("title") or "(无标题会话)").split())
+        titles.append(title[:80] + ("…" if len(title) > 80 else ""))
+
+
 def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool, mode: str,
                        now: float, skip_sync: bool, watermark: float | None,
                        *, is_host: bool = False, allow_running_cli_sessions: bool = False) -> None:
     collected = residue.collect_agent(key)
     checked = guard.check(key, collected["live_count"], collected["read_ok"])
     notes = entry["skipped_reasons"]
+    entry["live"] = _live_summary(collected)
+    if collected.get("note"):
+        notes.append(collected["note"])
+    if not collected["read_ok"]:
+        notes.append("存活集合不可读")
+    elif any(r.get("report_only") for r in collected["residues"]):
+        notes.append("未确认归属的残留已保护")
     todo = [r for r in collected["residues"] if not r.get("report_only")]
     sessions = collected.get("cli_sessions") or []
     update_baseline = False
@@ -537,7 +560,7 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
     session_cli_block = None if allow_running_cli_sessions else cli_block
     effective_running = running
     app_skip_note: str | None = None
-    needs_app_exit = bool(todo) or _has_deletable_app_sessions(
+    needs_app_exit = bool(todo and checked["ok"] and not cli_block) or _has_deletable_app_sessions(
         key, sessions, collected, session_cli_block, now, skip_sync, watermark
     )
 
@@ -575,6 +598,7 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
         elif not checked["ok"]:
             notes.append(f"guard 拦截：{checked['reason']}")
         elif dry_run:
+            _record_residue_details(entry, todo)
             entry["residues_cleaned"] = len(todo)
             entry["bytes_freed"] += sum(int(r.get("size") or 0) for r in todo)
         else:
@@ -589,6 +613,13 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                 entry["bytes_freed"] += _legacy_residue_bytes(res, todo) if freed is None else int(freed)
                 entry["failed"] += len(res.get("failed", []))
                 update_baseline = not res.get("failed")
+                failed_ids = {item.get("rid") for item in res.get("failed", [])}
+                eligible = [r for r in todo if r["rid"] not in failed_ids]
+                removed_paths = set(res.get("removed", []))
+                confirmed = eligible if len(eligible) == res.get("cleaned") else [
+                    r for r in eligible if r["target"].get("kind") == "path"
+                    and r["target"].get("path") in removed_paths]
+                _record_residue_details(entry, confirmed)
 
     deleted_any = False
     if sessions and key in AUTO_DELETE_SESSION_AGENTS and key in residue.CLI_DELETABLE:
@@ -613,7 +644,8 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                     need_close += 1
                     continue
                 if dry_run:
-                    entry["sessions_deleted"] += 1
+                    _record_session_detail(entry, session)
+                    entry["sessions_deleted"] += session.get("session_count", 1)
                     entry["bytes_freed"] += int(session.get("size") or 0)
                     continue
                 try:
@@ -634,7 +666,8 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
                 if failures:
                     entry["failed"] += len(failures)
                 elif res.get("cleaned", 1):
-                    entry["sessions_deleted"] += 1
+                    _record_session_detail(entry, session)
+                    entry["sessions_deleted"] += session.get("session_count", 1)
                     deleted_any = True
             if delete_errors:
                 notes.append(f"无界面会话删除失败（{', '.join(sorted(delete_errors))}）")
@@ -650,12 +683,12 @@ def _clean_agent_entry(key: str, entry: dict, running, cli_block, dry_run: bool,
             if uncollected:
                 notes.append(f"{uncollected} 个会话水位线之后有改动或时间不明，未收集，已保护")
 
-    if deleted_any:
-        after = residue.collect_agent(key)
-        if after["read_ok"]:
-            guard.record(key, after["live_count"])
-    elif update_baseline:
-        guard.record(key, collected["live_count"])
+    if not dry_run and (entry["residues_cleaned"] or deleted_any or entry["failed"]):
+        entry["live"] = _live_summary(residue.collect_agent(key))
+        if not entry["live"]["read_ok"]:
+            notes.append("清理后存活集合不可读")
+    if (deleted_any or update_baseline) and entry["live"]["read_ok"]:
+        guard.record(key, entry["live"]["live_count"])
 
 
 def run_clean(dry_run: bool = False, skip_sync: bool = False, *, mode: str = "rm") -> dict:
@@ -708,13 +741,15 @@ def run_clean(dry_run: bool = False, skip_sync: bool = False, *, mode: str = "rm
             "bytes_freed": 0,
             "skipped_reasons": [],
             "failed": 0,
+            "residue_details": {},
+            "session_titles": [],
         }
 
         running = agent_registry.running_apps(key, table)
         is_host = _is_host_agent(key, host_key, chain)
         cli_running = agent_registry.cli_processes_running(key, table) if spec.process_markers else False
         cli_block = _cli_process_block(key, table)
-        organize_block = report["sync"].get("organize_skip_reason") if key == "antigravity_cli" else None
+        organize_block = report["sync"].get("organize_skip_reason") if key in {"antigravity", "antigravity_cli"} else None
         if organize_block:
             cli_block = organize_block
         # agy 进程运行中且前置中台整理未报错/未超时时，放行超过 10 分钟未更新的旧无界面会话
@@ -760,38 +795,57 @@ def render_markdown(report: dict) -> str:
             f"⚠️ **注意：上一轮后台「{ORGANIZE_RULE}」失败**（run=`{alert['run_id']}`，state=`{alert['state']}`，原因：{alert['error']}）。原件仍在 `context/raw/` 中，本轮收集已自动并入补发重整。",
             "",
         ])
+    config = report.get("claude_config") or {}
+    elapsed = f"{sync['elapsed_sec']}s" if "elapsed_sec" in sync else "—"
+    live_heading = "当前存活会话（含分类明细）" if report["dry_run"] else "清理后存活会话（含分类明细）"
     lines.extend([
-        f"- **前置上下文同步**：{sync.get('summary', '未知')}（水位线：`{sync.get('watermark', '未知')}`"
-        + (f"，耗时 `{sync['elapsed_sec']}s`" if "elapsed_sec" in sync else "")
-        + "）",
-        f"- **探测到本机已安装 Agent**：**{t.get('installed_agents', len(report.get('agents', [])))}** 个（未安装自动跳过）",
-        f"- **本次清理总计**：残留 **{t['residues_cleaned']}** 条 · 无界面会话 **{t['sessions_deleted']}** 个 · 释放 **{fmt_bytes(t['bytes_freed'])}**"
-        + (
-            f" · Claude 全局配置清理 **{report['claude_config']['removed']}** 条"
-            if report.get("claude_config") and report["claude_config"].get("status") == "done"
-            else ""
-        ),
+        f"- **前置上下文同步**　{sync.get('summary', '未知')}（水位线 `{sync.get('watermark', '未知')}` · 耗时 {elapsed}）",
+        f"- **本机已安装 Agent**　{t.get('installed_agents', len(report['agents']))} 个",
+        f"- **本次清理总计**　残留 **{t['residues_cleaned']}** 条 · 无界面/无头会话 **{t['sessions_deleted']}** 个"
+        f" · 释放 **{fmt_bytes(t['bytes_freed'])}** · Claude 全局配置 **{config.get('removed', 0)}** 条",
         "",
-        "| Agent | 清理残留 | 清理无界面会话 | 释放空间 | 备注 / 跳过原因 |",
-        "|---|---:|---:|---:|---|",
+        f"| Agent | {live_heading} | 存活占用 | 本次清理残留 | 本次清理无界面/无头会话 | 释放空间 | 状态 / 跳过原因 |",
+        "|---|---|---:|---:|---:|---:|---|",
     ])
-    header_rows = len(lines)
+    details = []
     for a in report["agents"]:
-        if a["residues_cleaned"] == 0 and a["sessions_deleted"] == 0 and not a["skipped_reasons"] and a["failed"] == 0:
-            continue
-        notes = "；".join(a["skipped_reasons"]) if a["skipped_reasons"] else "✅ 已清净"
+        live = a.get("live") or {}
+        count = size = "—"
+        if live.get("read_ok"):
+            count = str(live["live_count"])
+            size = fmt_bytes(live["live_size"])
+            breakdown = "、".join(f"{item['label']} {item['count']}" for item in live.get("live_breakdown") or [])
+            if breakdown:
+                count += f"（{breakdown}）"
+        notes = list(a["skipped_reasons"])
         if a["failed"]:
-            notes = f"⚠️ 失败 {a['failed']} 项；" + notes
+            notes.insert(0, f"⚠️ 失败 {a['failed']} 项")
+        if not notes:
+            notes.append("已扫描" if report["dry_run"] else "已处理")
+        status = " · ".join(notes).replace("|", r"\|").replace("\n", " ")
         lines.append(
-            f"| {a['name']} | {a['residues_cleaned']} | {a['sessions_deleted']} | {fmt_bytes(a['bytes_freed'])} | {notes} |"
+            f"| {a['name']} | {count} | {size} | {a['residues_cleaned']} | {a['sessions_deleted']} "
+            f"| {fmt_bytes(a['bytes_freed'])} | {status} |"
         )
-    if len(lines) == header_rows:
-        lines.append("| 全部已安装 Agent | 0 | 0 | 0 B | ✅ 全部干净，无需清理 |")
-
+        if a["residues_cleaned"] or a["sessions_deleted"]:
+            parts = [f"{label} {n} 条" for label, n in (a.get("residue_details") or {}).items()]
+            unknown = a["residues_cleaned"] - sum((a.get("residue_details") or {}).values())
+            if unknown > 0:
+                parts.append(f"其他已处理残留 {unknown} 条")
+            titles = [re.sub(r"([\\`*_{}\[\]<>])", r"\\\1", title)
+                      for title in a.get("session_titles", [])]
+            if titles:
+                parts.append("会话 " + "、".join(titles))
+            if a["sessions_deleted"] > len(titles):
+                parts.append(f"会话共 {a['sessions_deleted']} 个")
+            details.append(f"- **{a['name']}**　" + " · ".join(parts))
+    lines.extend(["", "### 本次清理明细", "", *(details or ["本轮无清理项目。"])])
     if t["skipped_agents"]:
-        lines.extend(["", "**待退出 App 或受保护跳过**："])
-        for item in t["skipped_agents"]:
-            lines.append(f"- {item}")
+        lines.extend(["", "### 跳过或受保护项", ""])
+        lines.extend(f"- {item}" for item in t["skipped_agents"])
+    if any(a["key"] == "t3code" for a in report["agents"]):
+        lines.extend(["", "T3 Code 的扫描与清理范围仅限本机 `statev2.sqlite` 及其关联文件。"])
+    lines.extend(["", "SQLite 释放空间按移除的记录内容计量，空闲页可由数据库复用。"])
     return "\n".join(lines)
 
 
@@ -800,9 +854,18 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="仅预演，不触发收集、不删除文件")
     parser.add_argument("--skip-sync", action="store_true", help="跳过前置上下文收集（不推荐）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    parser.add_argument("--sync-only", action="store_true", help="仅完成上下文同步，供网页报告使用")
     args = parser.parse_args()
+    if args.sync_only and (args.dry_run or args.skip_sync):
+        parser.error("--sync-only 不能和 --dry-run 或 --skip-sync 同用")
 
     try:
+        if args.sync_only:
+            sync = trigger_context_sync()
+            if sync.get("organize_skip_reason"):
+                raise RuntimeError(sync["organize_skip_reason"])
+            print(json.dumps(sync, ensure_ascii=False))
+            return
         report = run_clean(dry_run=args.dry_run, skip_sync=args.skip_sync)
     except Exception as exc:
         print(f"❌ 清理已中止：{exc}", file=sys.stderr)

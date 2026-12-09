@@ -155,6 +155,7 @@ def _agent_state(key, collected, checked=None):
         "residue_count": len(todo),
         "residue_size": sum(r["size"] for r in todo),
         "cli_sessions": collected["cli_sessions"],
+        "residue_note": collected.get("note", ""),
     }
 
 
